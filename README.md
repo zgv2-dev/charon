@@ -77,6 +77,24 @@ router.apply(new_config).await?;            // unchanged links stay open
 
 `charon::core::Core` is the routing engine alone, with no sockets and no clock, for tests and simulations.
 
+## Passthrough
+
+A passthrough endpoint is a program that frames are handed to on their way along a route: a filter, a logger, a guard. It has two sides. Frames going left to right along the route's path go in at side `a` and are expected back at side `b`; frames going right to left go in at `b` and come back at `a`.
+
+```toml
+routes = ["gcs <-> fc"]
+
+[endpoints.guard]
+passthrough = { a = "udpout:127.0.0.1:14701", b = "udpin:127.0.0.1:14702" }
+on_fail = "bypass"               # default: skip it when it stalls; or "block"
+
+[[route]]
+path = "gcs <-> fc"
+via = ["guard"]                  # several are crossed in order, and in reverse on the way back
+```
+
+Charon sends a PING from system 254, component 240 into each side every 250 ms and expects it out of the other side. The program must pass these on like any other frame; they never reach an endpoint. A program that returns no probe for 500 ms has stalled: with `bypass` its route skips it, with `block` the route carries nothing. It is used again after it has returned probes for one second without a break. What a program gives back is checked against the route's filters and `disarmed_only` again.
+
 ## Not built yet
 
-Passthrough endpoints (`passthrough = { a, b }` and `via`) load and check, but `charon run` refuses a config that has one. The background service, TUI, GUI, discovery and tlogs come next.
+The background service, TUI, GUI, discovery and tlogs come next.

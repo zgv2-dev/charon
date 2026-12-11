@@ -226,3 +226,68 @@ async fn noise_does_not_make_a_far_end_and_closing_drops_tcp_clients() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_passthrough_program_sits_on_a_route_and_is_skipped_when_it_dies() {
+    use charon::core::PassState;
+    // the program: what it reads on x it writes from y, and the other way round
+    let ((x, x_addr), (y, _)) = (socket().await, socket().await);
+    let (c, c_addr) = socket().await;
+    let router = start(&format!(
+        r#"
+routes = ["A <-> C"]
+[endpoints.A]
+link = "udpin:127.0.0.1:0"
+[endpoints.C]
+link = "udpout:{c_addr}"
+[endpoints.f]
+passthrough = {{ a = "udpout:{x_addr}", b = "udpin:127.0.0.1:0" }}
+[[route]]
+path = "A <-> C"
+via = ["f"]
+"#
+    ))
+    .await;
+    let (side_a, side_b) = (router.local_addr("f:a").unwrap(), router.local_addr("f:b").unwrap());
+    let program = tokio::spawn(async move {
+        let (mut from_x, mut from_y) = ([0u8; 2048], [0u8; 2048]);
+        loop {
+            tokio::select! {
+                Ok((n, _)) = x.recv_from(&mut from_x) => { y.send_to(&from_x[..n], side_b).await.unwrap(); }
+                Ok((n, _)) = y.recv_from(&mut from_y) => { x.send_to(&from_y[..n], side_a).await.unwrap(); }
+            }
+        }
+    });
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let p = &router.snapshot().passes[0];
+            if (p.forward, p.back) == (PassState::Through, PassState::Through) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the passthrough never came up");
+
+    let (a, _) = socket().await;
+    let hb = heartbeat(0, 1, 1, 2, 3);
+    a.send_to(&hb, router.local_addr("A").unwrap()).await.unwrap();
+    assert_eq!(recv(&c).await, hb);
+    let cmd = command_long(0, 255, 190, 1, 1, 400);
+    c.send_to(&cmd, router.local_addr("C").unwrap()).await.unwrap();
+    assert_eq!(recv(&a).await, cmd);
+    let p = &router.snapshot().passes[0];
+    assert_eq!((p.sent, p.returned), (2, 2));
+    silent(&c).await; // no probe ever reaches an endpoint
+
+    program.abort();
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let hb = heartbeat(1, 1, 1, 2, 3);
+    a.send_to(&hb, router.local_addr("A").unwrap()).await.unwrap();
+    assert_eq!(recv(&c).await, hb);
+    let snap = router.snapshot();
+    assert_eq!(snap.passes[0].forward, PassState::Bypassed);
+    assert_eq!(snap.legs[0].bypassed, 1);
+    router.stop().await;
+}

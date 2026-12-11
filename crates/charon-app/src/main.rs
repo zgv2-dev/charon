@@ -233,7 +233,7 @@ fn run(args: &[String]) -> ExitCode {
                 _ = tokio::signal::ctrl_c() => break,
                 Ok(event) = events.recv() => match event {
                     charon::Event::Link { name, state } => tracing::info!("{name}: {}", state_text(&state)),
-                    charon::Event::Active { .. } => {} // the router logs it
+                    charon::Event::Active { .. } | charon::Event::Pass { .. } => {} // the router logs these
                 },
                 _ = every.tick(), if stats.is_some() => print!("{}", table(&router.snapshot())),
                 _ = look.tick() => {
@@ -287,6 +287,17 @@ fn table(snap: &Snapshot) -> String {
     for l in &snap.legs {
         let name = format!("{} -> {}{}", l.from, l.to, if l.auto { " (auto)" } else { "" });
         out += &format!("{name:<26} {:>9} {:>10} {:>11} {:>14}\n", l.passed, l.filtered, l.elsewhere, l.armed);
+    }
+    for p in &snap.passes {
+        let state = |s: charon::core::PassState| format!("{s:?}").to_lowercase();
+        out += &format!(
+            "passthrough {}: a to b {}, b to a {}, {} in, {} back\n",
+            p.name,
+            state(p.forward),
+            state(p.back),
+            p.sent,
+            p.returned
+        );
     }
     for w in &snap.warnings {
         out += &format!("warning: {w}\n");

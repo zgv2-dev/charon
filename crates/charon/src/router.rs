@@ -42,6 +42,8 @@ const DETACHED: usize = usize::MAX;
 pub enum Event {
     /// A failover group moved its traffic to another link.
     Active { group: String, link: String },
+    /// A passthrough started or stopped returning probes in one direction (`back`: from its side b to side a).
+    Pass { name: String, back: bool, state: core::PassState },
     /// A link connected, lost its far end, or gained or lost one of several.
     Link { name: String, state: link::State },
 }
@@ -50,6 +52,7 @@ pub enum Event {
 pub struct Snapshot {
     pub endpoints: Vec<core::EndpointStat>,
     pub legs: Vec<core::LegStat>,
+    pub passes: Vec<core::PassStat>,
     pub links: Vec<LinkStat>,
     pub warnings: Vec<String>,
 }
@@ -104,15 +107,28 @@ impl Inner {
 
     fn publish(&self, core: &mut Core) {
         for e in core.take_events() {
-            let core::Event::Active { group, link } = e;
-            tracing::info!("{group}: traffic now on {link}");
-            let _ = self.events.send(Event::Active { group, link });
+            let event = match e {
+                core::Event::Active { group, link } => {
+                    tracing::info!("{group}: traffic now on {link}");
+                    Event::Active { group, link }
+                }
+                core::Event::Pass { name, back, state } => {
+                    let way = if back { "b to a" } else { "a to b" };
+                    tracing::info!("{name} ({way}): {}", format!("{state:?}").to_lowercase());
+                    Event::Pass { name, back, state }
+                }
+            };
+            let _ = self.events.send(event);
         }
     }
 
     fn tick(&self) {
         let mut s = self.state.lock().unwrap();
-        s.core.tick(Instant::now());
+        for o in s.core.tick(Instant::now()) {
+            if let Some(Some(open)) = s.links.get(o.port) {
+                open.link.send(o.data, o.peer);
+            }
+        }
         self.publish(&mut s.core);
         for open in s.links.iter_mut().flatten() {
             let state = open.link.state();
@@ -225,7 +241,7 @@ impl Router {
 
     pub fn snapshot(&self) -> Snapshot {
         let s = self.inner.state.lock().unwrap();
-        let core::Snapshot { endpoints, legs, warnings } = s.core.snapshot(Instant::now());
+        let core::Snapshot { endpoints, legs, passes, warnings } = s.core.snapshot(Instant::now());
         let links = s
             .core
             .ports()
@@ -244,7 +260,7 @@ impl Router {
                 }
             })
             .collect();
-        Snapshot { endpoints, legs, links, warnings }
+        Snapshot { endpoints, legs, passes, links, warnings }
     }
 
     /// Group switches and link state changes, as they happen.

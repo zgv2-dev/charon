@@ -74,6 +74,8 @@ pub struct LegCfg {
     pub enabled: bool,
     /// Passthrough endpoints in the order this leg crosses them.
     pub via: Vec<String>,
+    /// This leg crosses them from side `b` to side `a`: it is the right-to-left leg of the path `via` is on.
+    pub via_back: bool,
     pub line: usize,
 }
 
@@ -775,6 +777,7 @@ impl Parser<'_> {
                 if let Some(via) = &d.via {
                     // the chain is written left to right for the path; the leg back crosses it in reverse
                     l.via = if n == 0 { via.clone() } else { via.iter().rev().cloned().collect() };
+                    l.via_back = n == 1;
                 }
             }
         }

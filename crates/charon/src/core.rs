@@ -4,13 +4,13 @@
 //! that starts there. Nothing the engine sends out is routed a second time, so routes cannot loop inside it.
 
 use std::{
-    collections::HashMap,
-    hash::{DefaultHasher, Hash, Hasher},
+    collections::{HashMap, VecDeque, hash_map::RandomState},
+    hash::{BuildHasher, DefaultHasher, Hash, Hasher},
     time::{Duration, Instant},
 };
 
 use crate::{
-    config::{Config, Filter, Gate, GroupMode, Kind},
+    config::{Config, Filter, Gate, GroupMode, Kind, OnFail},
     frame::{self, Crc, Frame},
 };
 
@@ -27,6 +27,16 @@ pub const MEMBER_DEAD: Duration = Duration::from_secs(2);
 pub const FAILBACK_AFTER: Duration = Duration::from_secs(3);
 /// How long a frame seen on one member of a dedup group is remembered.
 pub const DEDUP_WINDOW: Duration = Duration::from_secs(1);
+/// A probe goes into each passthrough this often.
+pub const PROBE_EVERY: Duration = Duration::from_millis(250);
+/// A passthrough that hasn't returned a probe for this long has stalled.
+pub const PASS_STALL: Duration = Duration::from_millis(500);
+/// A passthrough is used again once it has returned probes for this long without a break.
+pub const PASS_RECOVER: Duration = Duration::from_secs(1);
+/// The probe is a PING from this system and component (a UDP bridge), with a random number as its time.
+pub const PROBE_SYS: u8 = 254;
+pub const PROBE_COMP: u8 = 240;
+const PING: u32 = 4;
 /// In per-route message counts, every id the dialect doesn't know.
 pub const UNKNOWN_MSG: u32 = u32::MAX;
 
@@ -46,18 +56,48 @@ pub struct Port {
     ep: usize,
     /// Position in its group's order of preference.
     rank: usize,
+    /// For a side of a passthrough endpoint: which one, and 0 for side `a`, 1 for `b`.
+    pass: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// A failover group moved its traffic to another link.
     Active { group: String, link: String },
+    /// A passthrough started or stopped returning probes in one direction (`back`: from side b to side a).
+    Pass { name: String, back: bool, state: PassState },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PassState {
+    /// No route crosses it in this direction.
+    #[default]
+    Unused,
+    /// Frames go through the program.
+    Through,
+    /// It has stalled and frames skip it.
+    Bypassed,
+    /// It has stalled and its route carries nothing.
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PassStat {
+    pub name: String,
+    pub enabled: bool,
+    /// From side a to side b, and from b to a.
+    pub forward: PassState,
+    pub back: PassState,
+    /// Frames handed to the program, and frames it gave back, both directions together.
+    pub sent: u64,
+    pub returned: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Snapshot {
     pub endpoints: Vec<EndpointStat>,
     pub legs: Vec<LegStat>,
+    pub passes: Vec<PassStat>,
     pub warnings: Vec<String>,
 }
 
@@ -108,6 +148,13 @@ pub struct LegStat {
     pub elsewhere: u64,
     /// Held by `disarmed_only` while the vehicle was armed, or its state unknown.
     pub armed: u64,
+    /// Handed to the first passthrough on this route. What the programs don't give back shows as the gap between
+    /// this and `passed`.
+    pub via_in: u64,
+    /// Skipped a stalled passthrough.
+    pub bypassed: u64,
+    /// Stopped at a stalled passthrough with `on_fail = "block"`.
+    pub blocked: u64,
     /// (message id, passed, stopped), busiest first.
     pub msgs: Vec<(u32, u64, u64)>,
 }
@@ -228,8 +275,54 @@ struct Leg {
     enabled: bool,
     filter: Filter,
     gate: Gate,
+    /// Passthroughs in the order crossed, and whether from their side b to side a.
+    via: Vec<usize>,
+    back: bool,
     stat: LegStat,
     msgs: HashMap<u32, (u64, u64)>,
+}
+
+/// One direction through a passthrough.
+#[derive(Debug, Default)]
+struct Dir {
+    /// The leg that crosses in this direction, and this passthrough's place in its chain.
+    route: Option<(usize, usize)>,
+    /// Numbers of the probes still out.
+    tokens: VecDeque<u64>,
+    last_sent: Option<Instant>,
+    last_back: Option<Instant>,
+    ok_since: Option<Instant>,
+    was: PassState,
+}
+
+#[derive(Debug)]
+struct Pass {
+    name: String,
+    enabled: bool,
+    on_fail: OnFail,
+    /// Sides a and b.
+    ports: [usize; 2],
+    /// 0: from a to b; 1: from b to a.
+    dirs: [Dir; 2],
+    sent: u64,
+    returned: u64,
+}
+
+impl Pass {
+    fn state(&self, d: usize, now: Instant) -> PassState {
+        let dir = &self.dirs[d];
+        if dir.route.is_none() {
+            return PassState::Unused;
+        }
+        let alive = self.enabled
+            && dir.last_back.is_some_and(|t| fresh(t, now, PASS_STALL))
+            && dir.ok_since.is_some_and(|t| now.saturating_duration_since(t) >= PASS_RECOVER);
+        match (alive, self.on_fail) {
+            (true, _) => PassState::Through,
+            (false, OnFail::Bypass) => PassState::Bypassed,
+            (false, OnFail::Block) => PassState::Blocked,
+        }
+    }
 }
 
 /// Sends on one member of a group: to the far ends the target was heard at, if any of them are on this member.
@@ -254,22 +347,39 @@ pub struct Core {
     ports: Vec<Port>,
     eps: Vec<Ep>,
     legs: Vec<Leg>,
+    passes: Vec<Pass>,
     events: Vec<Event>,
 }
 
 impl Core {
     /// Builds the engine for a checked config.
     pub fn new(config: &Config) -> Result<Core, String> {
-        if let Some(p) = config.endpoints.iter().find(|e| matches!(e.kind, Kind::Passthrough { .. })) {
-            return Err(format!(
-                "{} is a passthrough endpoint. The config is valid, but this build can't run passthrough yet",
-                p.name
-            ));
-        }
         let mut ports: Vec<Port> = Vec::new();
         let mut eps: Vec<Ep> = Vec::new();
+        let mut passes: Vec<Pass> = Vec::new();
         for e in &config.endpoints {
             if config.group_of(&e.name).is_some() {
+                continue;
+            }
+            if let Kind::Passthrough { a, b, on_fail } = &e.kind {
+                for (side, addr) in [a, b].into_iter().enumerate() {
+                    ports.push(Port {
+                        name: format!("{}:{}", e.name, ["a", "b"][side]),
+                        addr: addr.clone(),
+                        ep: usize::MAX,
+                        rank: 0,
+                        pass: Some((passes.len(), side)),
+                    });
+                }
+                passes.push(Pass {
+                    name: e.name.clone(),
+                    enabled: e.enabled,
+                    on_fail: *on_fail,
+                    ports: [ports.len() - 2, ports.len() - 1],
+                    dirs: Default::default(),
+                    sent: 0,
+                    returned: 0,
+                });
                 continue;
             }
             let i = eps.len();
@@ -290,7 +400,7 @@ impl Core {
             match &e.kind {
                 Kind::Link(addr) => {
                     ep.ports.push(ports.len());
-                    ports.push(Port { name: e.name.clone(), addr: addr.clone(), ep: i, rank: 0 });
+                    ports.push(Port { name: e.name.clone(), addr: addr.clone(), ep: i, rank: 0, pass: None });
                 }
                 Kind::Group { members, mode } => {
                     let mut group = Group { mode: *mode, members: Vec::new(), active: None, seen: HashMap::new() };
@@ -304,11 +414,17 @@ impl Core {
                         }
                         group.members.push(Member { port: ports.len(), ..Member::default() });
                         ep.ports.push(ports.len());
-                        ports.push(Port { name: m.clone(), addr: addr.clone(), ep: i, rank: group.members.len() - 1 });
+                        ports.push(Port {
+                            name: m.clone(),
+                            addr: addr.clone(),
+                            ep: i,
+                            rank: group.members.len() - 1,
+                            pass: None,
+                        });
                     }
                     ep.group = Some(group);
                 }
-                Kind::Passthrough { .. } => unreachable!("refused above"),
+                Kind::Passthrough { .. } => unreachable!("handled above"),
             }
             eps.push(ep);
         }
@@ -324,6 +440,12 @@ impl Core {
                 enabled: l.enabled,
                 filter: l.filter.clone(),
                 gate: l.disarmed_only.clone(),
+                via: l
+                    .via
+                    .iter()
+                    .map(|v| passes.iter().position(|p| p.name == *v).ok_or_else(|| format!("no passthrough {v}")))
+                    .collect::<Result<_, _>>()?,
+                back: l.via_back,
                 stat: LegStat::default(),
                 msgs: HashMap::new(),
             });
@@ -339,6 +461,8 @@ impl Core {
                     enabled: true,
                     filter: Filter::default(),
                     gate: Gate::Off,
+                    via: Vec::new(),
+                    back: false,
                     stat: LegStat::default(),
                     msgs: HashMap::new(),
                 });
@@ -346,8 +470,11 @@ impl Core {
         }
         for (i, l) in legs.iter().enumerate() {
             eps[l.from].legs_out.push(i);
+            for (stage, &p) in l.via.iter().enumerate() {
+                passes[p].dirs[l.back as usize].route = Some((i, stage));
+            }
         }
-        Ok(Core { ports, eps, legs, events: Vec::new() })
+        Ok(Core { ports, eps, legs, passes, events: Vec::new() })
     }
 
     /// The physical links to open, in the order `ingest` and [`Out`] number them. Links of a disabled endpoint
@@ -357,7 +484,10 @@ impl Core {
     }
 
     pub fn port_enabled(&self, port: usize) -> bool {
-        self.eps[self.ports[port].ep].enabled
+        match self.ports[port].pass {
+            Some((p, _)) => self.passes[p].enabled,
+            None => self.eps[self.ports[port].ep].enabled,
+        }
     }
 
     /// Keeps what the engine before a config change had learned: where systems are, who is armed, which group
@@ -419,13 +549,163 @@ impl Core {
             return out;
         }
         for f in frame::frames(data) {
-            self.frame(port, peer, &f, now, &mut out);
+            match self.ports[port].pass {
+                Some((p, side)) => self.returned(p, side, &f, now, &mut out),
+                None => self.frame(port, peer, &f, now, &mut out),
+            }
         }
         out
     }
 
-    /// Housekeeping that must happen even when nothing arrives: a failover group whose active link went quiet.
-    pub fn tick(&mut self, now: Instant) {
+    /// A frame coming out of a passthrough program.
+    fn returned(&mut self, p: usize, side: usize, f: &Frame<'_>, now: Instant, out: &mut Vec<Out>) {
+        if f.crc == Crc::Invalid {
+            return;
+        }
+        // what comes out of side b went in at side a
+        let d = 1 - side;
+        let pass = &mut self.passes[p];
+        let h = f.header;
+        if h.msgid == PING && h.sysid == PROBE_SYS && h.compid == PROBE_COMP {
+            let mut token = [0u8; 8];
+            let n = f.payload.len().min(8);
+            token[..n].copy_from_slice(&f.payload[..n]);
+            let token = u64::from_le_bytes(token);
+            let dir = &mut pass.dirs[d];
+            if let Some(at) = dir.tokens.iter().position(|t| *t == token) {
+                dir.tokens.drain(..=at);
+                if !dir.last_back.is_some_and(|t| fresh(t, now, PASS_STALL)) {
+                    dir.ok_since = Some(now);
+                }
+                dir.last_back = Some(now);
+                return;
+            }
+        }
+        // while it is skipped, what it still gives back would arrive twice
+        let (PassState::Through, Some((li, stage))) = (pass.state(d, now), pass.dirs[d].route) else { return };
+        pass.returned += 1;
+        self.advance(li, stage + 1, f, None, now, out);
+    }
+
+    /// Moves a frame along a leg from the passthrough at `stage` on: into the next program that is working, or
+    /// to the leg's target. `only` is the delivery worked out when the frame entered, good as long as it hasn't
+    /// left the engine.
+    fn advance(
+        &mut self,
+        li: usize,
+        mut stage: usize,
+        f: &Frame<'_>,
+        mut only: Option<Vec<(usize, Peer)>>,
+        now: Instant,
+        out: &mut Vec<Out>,
+    ) {
+        let d = self.legs[li].back as usize;
+        while let Some(&p) = self.legs[li].via.get(stage) {
+            let pass = &mut self.passes[p];
+            match pass.state(d, now) {
+                PassState::Through => {
+                    pass.sent += 1;
+                    // going forward a frame enters at side a; going back, at side b
+                    out.push(Out { port: pass.ports[d], peer: None, data: f.bytes.to_vec() });
+                    return;
+                }
+                PassState::Blocked => {
+                    self.legs[li].stat.blocked += 1;
+                    self.count(li, f, false);
+                    return;
+                }
+                PassState::Bypassed | PassState::Unused => {
+                    self.legs[li].stat.bypassed += 1;
+                    stage += 1;
+                }
+            }
+        }
+        if only.is_none() {
+            // a program had it: judge what came back, not what went in
+            let target = frame::target(f.header.msgid, f.payload);
+            match self.judge(li, f, target, (usize::MAX, 0), now) {
+                Verdict::Pass(places) => only = Some(places),
+                stopped => return self.stopped(li, f, stopped),
+            }
+        }
+        self.deliver(li, f, &only.unwrap_or_default(), out);
+    }
+
+    fn count(&mut self, li: usize, f: &Frame<'_>, passed: bool) {
+        // ids outside the dialect are counted together: anyone can make up 16 million of them
+        let counted = if f.crc == Crc::Unknown { UNKNOWN_MSG } else { f.header.msgid };
+        let count = self.legs[li].msgs.entry(counted).or_default();
+        if passed { count.0 += 1 } else { count.1 += 1 }
+    }
+
+    fn stopped(&mut self, li: usize, f: &Frame<'_>, verdict: Verdict) {
+        self.count(li, f, false);
+        let stat = &mut self.legs[li].stat;
+        match verdict {
+            Verdict::Filtered => stat.filtered += 1,
+            Verdict::Elsewhere => stat.elsewhere += 1,
+            Verdict::Armed => stat.armed += 1,
+            Verdict::Pass(_) => {}
+        }
+    }
+
+    /// Writes a frame to its leg's target: to `only` these far ends, when the list isn't empty.
+    fn deliver(&mut self, li: usize, f: &Frame<'_>, only: &[(usize, Peer)], out: &mut Vec<Out>) {
+        self.count(li, f, true);
+        let leg = &mut self.legs[li];
+        leg.stat.passed += 1;
+        let to = &mut self.eps[leg.to];
+        to.stat.frames_out += 1;
+        to.stat.bytes_out += f.bytes.len() as u64;
+        let mut send = |port: usize, peer: Option<Peer>| out.push(Out { port, peer, data: f.bytes.to_vec() });
+        match &to.group {
+            Some(g) if g.mode == GroupMode::Failover => {
+                // before anything was heard, the preferred link is the best guess
+                if let Some(m) = g.members.get(g.active.unwrap_or(0)) {
+                    send_on(m.port, only, &mut send);
+                }
+            }
+            Some(g) => g.members.iter().for_each(|m| send_on(m.port, only, &mut send)),
+            None if only.is_empty() => send(to.ports[0], None),
+            None => only.iter().for_each(|(port, peer)| send(*port, Some(*peer))),
+        }
+    }
+
+    /// Housekeeping that must happen even when nothing arrives: a failover group whose active link went quiet,
+    /// and the probes that tell whether each passthrough program still passes frames on. Returns the probes to
+    /// write. Call it a few times a second.
+    pub fn tick(&mut self, now: Instant) -> Vec<Out> {
+        let mut out = Vec::new();
+        for pass in &mut self.passes {
+            for d in 0..2 {
+                let state = pass.state(d, now);
+                let dir = &mut pass.dirs[d];
+                if state != dir.was {
+                    dir.was = state;
+                    self.events.push(Event::Pass { name: pass.name.clone(), back: d == 1, state });
+                }
+                let due = !dir.last_sent.is_some_and(|t| now.saturating_duration_since(t) < PROBE_EVERY * 9 / 10);
+                if dir.route.is_none() || !pass.enabled || !due {
+                    continue;
+                }
+                // never 0 in its top byte, so the frame's zero trimming can't shorten it
+                let token = RandomState::new().build_hasher().finish() | 1 << 63;
+                dir.tokens.push_back(token);
+                if dir.tokens.len() > 8 {
+                    dir.tokens.pop_front();
+                }
+                dir.last_sent = Some(now);
+                let mut payload = [0u8; 14];
+                payload[..8].copy_from_slice(&token.to_le_bytes());
+                let data = frame::build_v2(0, PROBE_SYS, PROBE_COMP, PING, &payload);
+                out.push(Out { port: pass.ports[d], peer: None, data });
+            }
+        }
+        self.housekeeping(now);
+        out
+    }
+
+    fn housekeeping(&mut self, now: Instant) {
         for e in &mut self.eps {
             let Some(g) = &mut e.group else { continue };
             if g.mode == GroupMode::Failover
@@ -507,41 +787,13 @@ impl Core {
             if !self.legs[li].enabled || !self.eps[self.legs[li].to].enabled {
                 continue;
             }
-            let verdict = self.judge(li, f, (target_sys, target_comp), (port, peer), now);
-            let leg = &mut self.legs[li];
-            // ids outside the dialect are counted together: anyone can make up 16 million of them
-            let counted = if f.crc == Crc::Unknown { UNKNOWN_MSG } else { h.msgid };
-            let count = leg.msgs.entry(counted).or_default();
-            let only = match verdict {
+            match self.judge(li, f, (target_sys, target_comp), (port, peer), now) {
+                Verdict::Pass(only) if self.legs[li].via.is_empty() => self.deliver(li, f, &only, out),
                 Verdict::Pass(only) => {
-                    leg.stat.passed += 1;
-                    count.0 += 1;
-                    only
+                    self.legs[li].stat.via_in += 1;
+                    self.advance(li, 0, f, Some(only), now, out);
                 }
-                stopped => {
-                    count.1 += 1;
-                    match stopped {
-                        Verdict::Filtered => leg.stat.filtered += 1,
-                        Verdict::Elsewhere => leg.stat.elsewhere += 1,
-                        _ => leg.stat.armed += 1,
-                    }
-                    continue;
-                }
-            };
-            let to = &mut self.eps[leg.to];
-            to.stat.frames_out += 1;
-            to.stat.bytes_out += f.bytes.len() as u64;
-            let mut send = |port: usize, peer: Option<Peer>| out.push(Out { port, peer, data: f.bytes.to_vec() });
-            match &to.group {
-                Some(g) if g.mode == GroupMode::Failover => {
-                    // before anything was heard, the preferred link is the best guess
-                    if let Some(m) = g.members.get(g.active.unwrap_or(0)) {
-                        send_on(m.port, &only, &mut send);
-                    }
-                }
-                Some(g) => g.members.iter().for_each(|m| send_on(m.port, &only, &mut send)),
-                None if only.is_empty() => send(to.ports[0], None),
-                None => only.iter().for_each(|(port, peer)| send(*port, Some(*peer))),
+                stopped => self.stopped(li, f, stopped),
             }
         }
     }
@@ -621,6 +873,16 @@ impl Core {
             s.msgs = l.msgs.iter().map(|(&id, &(pass, stop))| (id, pass, stop)).collect();
             s.msgs.sort_by_key(|&(id, pass, stop)| (std::cmp::Reverse(pass + stop), id));
             snap.legs.push(s);
+        }
+        for p in &self.passes {
+            snap.passes.push(PassStat {
+                name: p.name.clone(),
+                enabled: p.enabled,
+                forward: p.state(0, now),
+                back: p.state(1, now),
+                sent: p.sent,
+                returned: p.returned,
+            });
         }
         // one target hearing the same component from two endpoints sees two sequence counters as one sender
         for (t, target) in self.eps.iter().enumerate() {
@@ -1159,13 +1421,132 @@ link = "udpout:127.0.0.1:14550"
         );
     }
 
+    const VIA: &str = r#"
+routes = ["A <-> C"]
+[endpoints.A]
+link = "udpin:0.0.0.0:1"
+[endpoints.C]
+link = "udpout:127.0.0.1:2"
+[endpoints.f]
+passthrough = { a = "udpout:127.0.0.1:7", b = "udpin:127.0.0.1:8" }
+[endpoints.g]
+passthrough = { a = "udpout:127.0.0.1:17", b = "udpin:127.0.0.1:18" }
+[[route]]
+path = "A <-> C"
+via = ["f"]
+"#;
+
+    impl Bench {
+        /// Lets time pass in probe-sized steps; the named passthrough programs hand every probe back.
+        fn pump(&mut self, ms: u64, working: &[&str]) {
+            for _ in 0..ms / 250 {
+                self.now += Duration::from_millis(250);
+                for probe in self.core.tick(self.now) {
+                    let (name, side) = self.core.ports()[probe.port].name.split_once(':').unwrap();
+                    if working.contains(&name) {
+                        let exit = self.port(&format!("{name}:{}", if side == "a" { "b" } else { "a" }));
+                        let out = self.core.ingest(exit, 0, &probe.data, self.now);
+                        assert!(out.is_empty(), "a probe never leaves the passthrough");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
-    fn passthrough_is_refused_for_now() {
-        let config = Config::parse(
-            "routes = []\n[endpoints.f]\npassthrough = { a = \"udpout:127.0.0.1:7\", b = \"udpout:127.0.0.1:8\" }\n",
-        )
-        .unwrap()
-        .config;
-        assert!(Core::new(&config).err().unwrap().contains("can't run passthrough yet"));
+    fn frames_cross_a_working_passthrough_both_ways() {
+        let mut b = Bench::new(VIA);
+        b.pump(1_500, &["f"]);
+        let hb = heartbeat(0, 1, 1, 2, 3);
+        assert_eq!(b.send("A", &hb), ["f:a"], "in at side a");
+        assert_eq!(b.send("f:b", &hb), ["C"], "out at side b, on to the target");
+        let cmd = command_long(0, 255, 190, 1, 1, ARM);
+        assert_eq!(b.send("C", &cmd), ["f:b"]);
+        assert_eq!(b.send("f:a", &cmd), ["A"]);
+        let leg = b.leg("A", "C");
+        assert_eq!((leg.via_in, leg.passed, leg.bypassed), (1, 1, 0));
+        let snap = b.core.snapshot(b.now);
+        assert_eq!((snap.passes[0].forward, snap.passes[0].back), (PassState::Through, PassState::Through));
+        assert_eq!((snap.passes[0].sent, snap.passes[0].returned), (2, 2));
+        assert_eq!(snap.passes[1].forward, PassState::Unused);
+        assert!(snap.endpoints.iter().all(|e| e.systems.len() == 1), "nothing is learned from a passthrough's sides");
+        // someone else's PING with the probe's identity but another number is an ordinary frame
+        let ping = v2(0, PROBE_SYS, PROBE_COMP, 4, &[9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(b.send("f:b", &ping), ["C"]);
+    }
+
+    #[test]
+    fn a_stalled_passthrough_is_skipped_until_it_has_worked_for_a_second() {
+        let mut b = Bench::new(VIA);
+        let hb = heartbeat(0, 1, 1, 2, 3);
+        assert_eq!(b.send("A", &hb), ["C"], "not yet known to work: skipped");
+        b.pump(750, &["f"]);
+        assert_eq!(b.send("A", &hb), ["C"], "probes came back, but not for a second yet");
+        b.pump(500, &["f"]);
+        assert_eq!(b.send("A", &hb), ["f:a"]);
+        b.pump(500, &[]);
+        assert_eq!(b.send("A", &hb), ["C"], "no probe for 500 ms");
+        assert_eq!(b.send("f:b", &hb), [] as [&str; 0], "what it still gives back is dropped, not sent twice");
+        b.pump(500, &["f"]);
+        assert_eq!(b.send("A", &hb), ["C"]);
+        b.pump(750, &["f"]);
+        assert_eq!(b.send("A", &hb), ["f:a"]);
+        assert_eq!(b.leg("A", "C").bypassed, 4);
+        let events: Vec<Event> =
+            b.core.take_events().into_iter().filter(|e| matches!(e, Event::Pass { back: false, .. })).collect();
+        let states: Vec<PassState> = events
+            .iter()
+            .map(|e| match e {
+                Event::Pass { state, .. } => *state,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(states, [PassState::Bypassed, PassState::Through, PassState::Bypassed, PassState::Through]);
+    }
+
+    #[test]
+    fn on_fail_block_carries_nothing_while_the_program_is_down() {
+        let mut b = Bench::new(&VIA.replace("\"udpin:127.0.0.1:8\" }", "\"udpin:127.0.0.1:8\" }\non_fail = \"block\""));
+        let hb = heartbeat(0, 1, 1, 2, 3);
+        assert_eq!(b.send("A", &hb), [] as [&str; 0]);
+        b.pump(1_500, &["f"]);
+        assert_eq!(b.send("A", &hb), ["f:a"]);
+        b.pump(750, &[]);
+        assert_eq!(b.send("A", &hb), [] as [&str; 0]);
+        assert_eq!(b.send("C", &heartbeat(0, 255, 190, 6, 8)), [] as [&str; 0]);
+        assert_eq!((b.leg("A", "C").blocked, b.leg("C", "A").blocked), (2, 1));
+        assert_eq!(b.core.snapshot(b.now).passes[0].forward, PassState::Blocked);
+    }
+
+    #[test]
+    fn a_chain_is_crossed_in_order_and_backwards_on_the_way_back() {
+        let mut b = Bench::new(&VIA.replace("via = [\"f\"]", "via = [\"f\", \"g\"]"));
+        b.pump(1_500, &["f", "g"]);
+        let hb = heartbeat(0, 1, 1, 2, 3);
+        assert_eq!(b.send("A", &hb), ["f:a"]);
+        assert_eq!(b.send("f:b", &hb), ["g:a"]);
+        assert_eq!(b.send("g:b", &hb), ["C"]);
+        let cmd = command_long(0, 255, 190, 1, 1, ARM);
+        assert_eq!(b.send("C", &cmd), ["g:b"]);
+        assert_eq!(b.send("g:a", &cmd), ["f:b"]);
+        assert_eq!(b.send("f:a", &cmd), ["A"]);
+        // g stops: frames leave f and go straight to the target
+        b.pump(750, &["f"]);
+        assert_eq!(b.send("A", &hb), ["f:a"]);
+        assert_eq!(b.send("f:b", &hb), ["C"]);
+        assert_eq!(b.send("C", &cmd), ["f:b"]);
+    }
+
+    #[test]
+    fn what_a_program_gives_back_is_judged_again() {
+        let mut b = Bench::new(&format!("{VIA}[[route]]\npath = \"C -> A\"\ndisarmed_only = [\"COMMAND_LONG\"]\n"));
+        b.pump(1_500, &["f"]);
+        b.send("A", &heartbeat_armed(0, 1, 1, false));
+        let cmd = command_long(0, 255, 190, 1, 1, ARM);
+        assert_eq!(b.send("C", &cmd), ["f:b"], "disarmed when it went in");
+        b.send("A", &heartbeat_armed(1, 1, 1, true));
+        assert_eq!(b.send("f:a", &cmd), [] as [&str; 0], "armed by the time it came out");
+        assert_eq!(b.leg("C", "A").armed, 1);
+        assert_eq!(b.send("C", &cmd), [] as [&str; 0], "and now it doesn't go in at all");
     }
 }
