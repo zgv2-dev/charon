@@ -218,6 +218,8 @@ struct Ep {
     enabled: bool,
     filter_in: Filter,
     filter_out: Filter,
+    /// Set when this endpoint is recorded: the name its frames are handed out under.
+    tlog: Option<std::sync::Arc<str>>,
     ports: Vec<usize>,
     group: Option<Group>,
     legs_out: Vec<usize>,
@@ -349,6 +351,8 @@ pub struct Core {
     legs: Vec<Leg>,
     passes: Vec<Pass>,
     events: Vec<Event>,
+    /// Frames of recorded endpoints since the last `take_records`.
+    records: Vec<(std::sync::Arc<str>, Vec<u8>)>,
 }
 
 impl Core {
@@ -389,6 +393,7 @@ impl Core {
                 enabled: e.enabled,
                 filter_in: e.filter_in.clone(),
                 filter_out: e.filter_out.clone(),
+                tlog: e.tlog.then(|| e.name.as_str().into()),
                 ports: Vec::new(),
                 group: None,
                 legs_out: Vec::new(),
@@ -474,7 +479,7 @@ impl Core {
                 passes[p].dirs[l.back as usize].route = Some((i, stage));
             }
         }
-        Ok(Core { ports, eps, legs, passes, events: Vec::new() })
+        Ok(Core { ports, eps, legs, passes, events: Vec::new(), records: Vec::new() })
     }
 
     /// The physical links to open, in the order `ingest` and [`Out`] number them. Links of a disabled endpoint
@@ -535,6 +540,12 @@ impl Core {
                     .and_then(|p| g.members.iter().position(|m| m.port == p));
             }
         }
+    }
+
+    /// For endpoints with `tlog = true`: every frame received from them (before any filter) and every frame sent
+    /// to them since the last call, under the endpoint's name. Whoever runs the engine writes them down.
+    pub fn take_records(&mut self) -> Vec<(std::sync::Arc<str>, Vec<u8>)> {
+        std::mem::take(&mut self.records)
     }
 
     /// What happened since the last call.
@@ -657,6 +668,9 @@ impl Core {
         let to = &mut self.eps[leg.to];
         to.stat.frames_out += 1;
         to.stat.bytes_out += f.bytes.len() as u64;
+        if let Some(name) = &to.tlog {
+            self.records.push((name.clone(), f.bytes.to_vec()));
+        }
         let mut send = |port: usize, peer: Option<Peer>| out.push(Out { port, peer, data: f.bytes.to_vec() });
         match &to.group {
             Some(g) if g.mode == GroupMode::Failover => {
@@ -763,6 +777,9 @@ impl Core {
                     *first = (now, rank);
                 }
             }
+        }
+        if let Some(name) = &e.tlog {
+            self.records.push((name.clone(), f.bytes.to_vec()));
         }
         e.heard.insert((h.sysid, h.compid), Heard { at: now, port, peer });
         // a group is one sender arriving over several links: one counter for all of them

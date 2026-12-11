@@ -31,6 +31,7 @@ use crate::{
     config::Config,
     core::{self, Core, Peer},
     link::{self, Link},
+    tlog::{Limits, Recorder},
 };
 
 /// How often group failover and link states are looked at when nothing arrives.
@@ -54,7 +55,18 @@ pub struct Snapshot {
     pub legs: Vec<core::LegStat>,
     pub passes: Vec<core::PassStat>,
     pub links: Vec<LinkStat>,
+    /// The file each recorded endpoint is being written to.
+    pub tlogs: Vec<TlogStat>,
+    /// Frames not recorded because the disk couldn't keep up.
+    pub tlog_dropped: u64,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TlogStat {
+    pub endpoint: String,
+    pub path: std::path::PathBuf,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +93,24 @@ struct State {
     core: Core,
     /// By port number; `None` where the endpoint is disabled.
     links: Vec<Option<Open>>,
+    /// Running while any endpoint has `tlog = true`.
+    recorder: Option<Recorder>,
+}
+
+impl State {
+    /// After anything that may have routed frames: queue the writes and hand recorded frames to the recorder.
+    fn flush(&mut self, out: Vec<core::Out>) {
+        for o in out {
+            if let Some(Some(open)) = self.links.get(o.port) {
+                open.link.send(o.data, o.peer);
+            }
+        }
+        for (name, data) in self.core.take_records() {
+            if let Some(r) = &self.recorder {
+                r.write(&name, data);
+            }
+        }
+    }
 }
 
 struct Inner {
@@ -97,11 +127,7 @@ impl Inner {
         let mut s = self.state.lock().unwrap();
         // read under the lock: a config change renumbers links while holding it
         let out = s.core.ingest(port.load(Ordering::Relaxed), peer, data, Instant::now());
-        for o in out {
-            if let Some(Some(open)) = s.links.get(o.port) {
-                open.link.send(o.data, o.peer);
-            }
-        }
+        s.flush(out);
         self.publish(&mut s.core);
     }
 
@@ -124,11 +150,8 @@ impl Inner {
 
     fn tick(&self) {
         let mut s = self.state.lock().unwrap();
-        for o in s.core.tick(Instant::now()) {
-            if let Some(Some(open)) = s.links.get(o.port) {
-                open.link.send(o.data, o.peer);
-            }
-        }
+        let out = s.core.tick(Instant::now());
+        s.flush(out);
         self.publish(&mut s.core);
         for open in s.links.iter_mut().flatten() {
             let state = open.link.state();
@@ -152,7 +175,7 @@ impl Router {
         let core = Core::new(&Config::default()).map_err(io::Error::other)?;
         let (events, _) = broadcast::channel(256);
         let inner = Arc::new(Inner {
-            state: Mutex::new(State { core, links: Vec::new() }),
+            state: Mutex::new(State { core, links: Vec::new(), recorder: None }),
             config: Mutex::new(Config::default()),
             events,
             applying: tokio::sync::Mutex::new(()),
@@ -230,6 +253,16 @@ impl Router {
             }
         }
         s.links = links;
+        let limits = Limits {
+            dir: config.tlog.dir.clone().unwrap_or_else(|| crate::platform::data_dir().join("tlogs")),
+            max_files: config.tlog.max_files,
+            max_total_bytes: config.tlog.max_total_mb.saturating_mul(1024 * 1024),
+        };
+        if !config.endpoints.iter().any(|e| e.tlog && e.enabled) {
+            s.recorder = None;
+        } else if s.recorder.as_ref().is_none_or(|r| r.limits != limits) {
+            s.recorder = Some(Recorder::start(limits));
+        }
         *self.inner.config.lock().unwrap() = config;
         Ok(())
     }
@@ -260,7 +293,17 @@ impl Router {
                 }
             })
             .collect();
-        Snapshot { endpoints, legs, passes, links, warnings }
+        let tlogs =
+            s.recorder.iter().flat_map(|r| r.files()).map(|(endpoint, path, bytes)| TlogStat { endpoint, path, bytes });
+        Snapshot {
+            endpoints,
+            legs,
+            passes,
+            links,
+            tlogs: tlogs.collect(),
+            tlog_dropped: s.recorder.as_ref().map_or(0, |r| r.dropped()),
+            warnings,
+        }
     }
 
     /// Group switches and link state changes, as they happen.

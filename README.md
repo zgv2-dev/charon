@@ -95,6 +95,21 @@ via = ["guard"]                  # several are crossed in order, and in reverse 
 
 Charon sends a PING from system 254, component 240 into each side every 250 ms and expects it out of the other side. The program must pass these on like any other frame; they never reach an endpoint. A program that returns no probe for 500 ms has stalled: with `bypass` its route skips it, with `block` the route carries nothing. It is used again after it has returned probes for one second without a break. What a program gives back is checked against the route's filters and `disarmed_only` again.
 
+## Tlogs
+
+```toml
+[tlog]                 # optional; these are the defaults
+max_files = 100        # the oldest files are deleted to stay within both limits
+max_total_mb = 4096
+# dir = "D:/tlogs"     # default: the tlogs folder in Charon's data folder
+
+[endpoints.fc]
+link = "udpin:0.0.0.0:14551"
+tlog = true            # everything received from fc and everything sent to it
+```
+
+Files are named `<endpoint>-<UTC date>-<time>.tlog`, in the format Mission Planner and QGC read, and are cut at 256 MB.
+
 ## Not built yet
 
-The background service, TUI, GUI, discovery and tlogs come next.
+The background service, TUI, GUI and discovery come next.

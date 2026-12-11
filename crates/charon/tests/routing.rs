@@ -291,3 +291,37 @@ via = ["f"]
     assert_eq!(snap.legs[0].bypassed, 1);
     router.stop().await;
 }
+
+#[tokio::test]
+async fn a_recorded_endpoint_gets_a_tlog_of_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gcs, gcs_addr) = socket().await;
+    let router = start(&format!(
+        "routes = [\"fc <-> gcs\"]\n[tlog]\ndir = '{}'\n[endpoints.fc]\nlink = \"udpin:127.0.0.1:0\"\ntlog = true\n[endpoints.gcs]\nlink = \"udpout:{gcs_addr}\"\n",
+        dir.path().display()
+    ))
+    .await;
+    let (fc, _) = socket().await;
+    let hb = heartbeat(0, 1, 1, 2, 3);
+    fc.send_to(&hb, router.local_addr("fc").unwrap()).await.unwrap();
+    assert_eq!(recv(&gcs).await, hb);
+    let cmd = command_long(0, 255, 190, 1, 1, 400);
+    gcs.send_to(&cmd, router.local_addr("gcs").unwrap()).await.unwrap();
+    assert_eq!(recv(&fc).await, cmd);
+    let tlog = timeout(WAIT, async {
+        loop {
+            match router.snapshot().tlogs.into_iter().find(|t| t.bytes >= (hb.len() + cmd.len() + 16) as u64) {
+                Some(t) => break t,
+                None => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("nothing was recorded");
+    assert_eq!(tlog.endpoint, "fc");
+    let bytes = std::fs::read(&tlog.path).unwrap();
+    let frames: Vec<&[u8]> = charon::tlog::read(&bytes).into_iter().map(|(_, f)| f).collect();
+    assert_eq!(frames, [&hb[..], &cmd[..]]);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "gcs is not recorded");
+    router.stop().await;
+}

@@ -21,3 +21,23 @@ fn exclusive(sock: &socket2::Socket) -> std::io::Result<()> {
     };
     if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
+
+/// Charon's own folder for its config and recordings: `%APPDATA%\\Charon`, `~/Library/Application Support/Charon`,
+/// or `$XDG_CONFIG_HOME/charon` (`~/.config/charon`). `CHARON_HOME` overrides it.
+pub fn data_dir() -> std::path::PathBuf {
+    use std::{env::var_os, path::PathBuf};
+    if let Some(dir) = var_os("CHARON_HOME").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let home = || PathBuf::from(var_os("HOME").or_else(|| var_os("USERPROFILE")).unwrap_or_else(|| ".".into()));
+    if cfg!(windows) {
+        var_os("APPDATA").map_or_else(|| home().join("AppData").join("Roaming"), PathBuf::from).join("Charon")
+    } else if cfg!(target_os = "macos") {
+        home().join("Library").join("Application Support").join("Charon")
+    } else {
+        var_os("XDG_CONFIG_HOME")
+            .filter(|d| !d.is_empty())
+            .map_or_else(|| home().join(".config"), PathBuf::from)
+            .join("charon")
+    }
+}

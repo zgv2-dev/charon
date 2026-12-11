@@ -14,6 +14,23 @@ pub struct Config {
     pub endpoints: Vec<EndpointCfg>,
     /// One entry per direction: `A <-> C` is two legs.
     pub legs: Vec<LegCfg>,
+    pub tlog: TlogCfg,
+}
+
+/// Where endpoints with `tlog = true` record, and how much may pile up there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TlogCfg {
+    /// `None` is the `tlogs` folder in Charon's data folder.
+    pub dir: Option<std::path::PathBuf>,
+    /// The oldest files are deleted to stay within both limits.
+    pub max_files: usize,
+    pub max_total_mb: u64,
+}
+
+impl Default for TlogCfg {
+    fn default() -> Self {
+        TlogCfg { dir: None, max_files: 100, max_total_mb: 4096 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +40,8 @@ pub struct EndpointCfg {
     /// Auto endpoints form one bus and route among themselves by target, as mavlink-router does.
     pub auto: bool,
     pub enabled: bool,
+    /// Record what this endpoint receives and what is sent to it.
+    pub tlog: bool,
     /// Applied to everything this endpoint receives, before any route.
     pub filter_in: Filter,
     /// Applied to everything about to be sent to this endpoint, after the route.
@@ -272,13 +291,39 @@ impl Parser<'_> {
                     }
                     None => self.err(span, "endpoints must be tables: [endpoints.NAME]"),
                 },
+                "tlog" => match item.as_table_like() {
+                    Some(t) => {
+                        for (k, v) in t.iter() {
+                            let size = |p: &mut Self| {
+                                let n = v.as_integer().and_then(|n| u64::try_from(n).ok()).filter(|n| *n > 0);
+                                if n.is_none() {
+                                    p.err(v.span(), format!("tlog.{k} must be a number above 0"));
+                                }
+                                n
+                            };
+                            match k {
+                                "dir" => match v.as_str() {
+                                    Some(d) if !d.trim().is_empty() => config.tlog.dir = Some(d.into()),
+                                    _ => self.err(v.span(), "tlog.dir must be a folder path"),
+                                },
+                                "max_files" => config.tlog.max_files = size(self).map_or(100, |n| n as usize),
+                                "max_total_mb" => config.tlog.max_total_mb = size(self).unwrap_or(4096),
+                                _ => self.err(
+                                    v.span(),
+                                    format!("unknown key \"{k}\" in [tlog]: dir, max_files or max_total_mb"),
+                                ),
+                            }
+                        }
+                    }
+                    None => self.err(span, "tlog settings are a table: [tlog]"),
+                },
                 "route" => match item.as_array_of_tables() {
                     Some(tables) => details.extend(tables.iter().filter_map(|t| self.detail(t))),
                     None => self.err(span, "route detail is written as [[route]] with a path"),
                 },
                 other => self.err(
                     span,
-                    format!("unknown key \"{other}\"; expected version, routes, [endpoints.NAME] or [[route]]"),
+                    format!("unknown key \"{other}\"; expected version, routes, [tlog], [endpoints.NAME] or [[route]]"),
                 ),
             }
         }
@@ -417,6 +462,7 @@ impl Parser<'_> {
             kind: Kind::Group { members: Vec::new(), mode: GroupMode::Failover },
             auto: false,
             enabled: true,
+            tlog: false,
             filter_in: Filter::default(),
             filter_out: Filter::default(),
             line,
@@ -463,6 +509,12 @@ impl Parser<'_> {
                     _ => self.err(kspan, "mode must be \"routed\" or \"auto\""),
                 },
                 "enabled" => e.enabled = self.bool(v, "enabled").unwrap_or(true),
+                "tlog" => {
+                    e.tlog = self.bool(v, "tlog").unwrap_or(false);
+                    if e.tlog {
+                        extra.push((key.to_string(), kline));
+                    }
+                }
                 "routes" | "route" => self.err(
                     kspan,
                     format!(
@@ -512,7 +564,8 @@ impl Parser<'_> {
             };
         } else if let Some((a, b, _)) = pass {
             for (key, l) in &extra {
-                self.err_at(*l, format!("{key} doesn't apply to a passthrough endpoint; filter on the route instead"));
+                let hint = if key == "tlog" { "" } else { "; filter on the route instead" };
+                self.err_at(*l, format!("{key} doesn't apply to a passthrough endpoint{hint}"));
             }
             e.kind = Kind::Passthrough { a, b, on_fail: on_fail.map_or(OnFail::Bypass, |(f, _)| f) };
         }
@@ -546,10 +599,10 @@ impl Parser<'_> {
                             self.err_at(g.line, format!("group {}: {m} is a passthrough, not a link", g.name))
                         }
                         Kind::Link(_) => {
-                            if e.auto || !e.filter_in.is_empty() || !e.filter_out.is_empty() {
+                            if e.auto || e.tlog || !e.filter_in.is_empty() || !e.filter_out.is_empty() {
                                 self.err_at(
                                     e.line,
-                                    format!("{m} belongs to group {}: set mode and filters on the group", g.name),
+                                    format!("{m} belongs to group {}: set mode, tlog and filters on the group", g.name),
                                 );
                             }
                         }
