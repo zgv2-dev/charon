@@ -505,7 +505,20 @@ impl Core {
     pub fn adopt(&mut self, old: Core) {
         let port_of: HashMap<&str, usize> = self.ports.iter().enumerate().map(|(i, p)| (p.name.as_str(), i)).collect();
         let new_addrs: Vec<crate::addr::Addr> = self.ports.iter().map(|p| p.addr.clone()).collect();
-        let Core { ports: old_ports, eps: old_eps, legs: old_legs, .. } = old;
+        let Core { ports: old_ports, eps: old_eps, legs: old_legs, passes: old_passes, .. } = old;
+        // a program that was passing frames still is: without this every change would skip (or block) it for a second
+        for o in old_passes {
+            let Some(n) = self.passes.iter_mut().find(|n| n.name == o.name) else { continue };
+            let same_links = (0..2).all(|side| new_addrs[n.ports[side]] == old_ports[o.ports[side]].addr);
+            if !same_links || !n.enabled || !o.enabled {
+                continue;
+            }
+            for (new, old) in n.dirs.iter_mut().zip(o.dirs) {
+                *new = Dir { route: new.route, ..old };
+            }
+            n.sent = o.sent;
+            n.returned = o.returned;
+        }
         let names: Vec<String> = old_eps.iter().map(|e| e.name.clone()).collect();
         for l in old_legs {
             let (from, to) = (&names[l.from], &names[l.to]);
@@ -594,12 +607,17 @@ impl Core {
                     dir.ok_since = Some(now);
                 }
                 dir.last_back = Some(now);
-                return;
             }
+            // a probe that came back twice, late, or out of the side it went in is still a probe: it ends here
+            return;
         }
         // while it is skipped, what it still gives back would arrive twice
         let (PassState::Through, Some((li, stage))) = (pass.state(d, now), pass.dirs[d].route) else { return };
-        pass.returned += 1;
+        let leg = &self.legs[li];
+        if !leg.enabled || !self.eps[leg.from].enabled || !self.eps[leg.to].enabled {
+            return;
+        }
+        self.passes[p].returned += 1;
         self.advance(li, stage + 1, f, None, now, out);
     }
 
@@ -1492,9 +1510,10 @@ via = ["f"]
         assert_eq!((snap.passes[0].sent, snap.passes[0].returned), (2, 2));
         assert_eq!(snap.passes[1].forward, PassState::Unused);
         assert!(snap.endpoints.iter().all(|e| e.systems.len() == 1), "nothing is learned from a passthrough's sides");
-        // someone else's PING with the probe's identity but another number is an ordinary frame
+        // a PING with the probe's identity never leaves, whatever its number: one that came back twice or late
         let ping = v2(0, PROBE_SYS, PROBE_COMP, 4, &[9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(b.send("f:b", &ping), ["C"]);
+        assert_eq!(b.send("f:b", &ping), [] as [&str; 0]);
+        assert_eq!(b.send("f:a", &ping), [] as [&str; 0]);
     }
 
     #[test]
@@ -1570,5 +1589,43 @@ via = ["f"]
         assert_eq!(b.send("f:a", &cmd), [] as [&str; 0], "armed by the time it came out");
         assert_eq!(b.leg("C", "A").armed, 1);
         assert_eq!(b.send("C", &cmd), [] as [&str; 0], "and now it doesn't go in at all");
+    }
+
+    #[test]
+    fn a_config_change_keeps_a_working_passthrough_working() {
+        let blocking = VIA.replace("\"udpin:127.0.0.1:8\" }", "\"udpin:127.0.0.1:8\" }\non_fail = \"block\"");
+        let mut b = Bench::new(&blocking);
+        b.pump(1_500, &["f"]);
+        let hb = heartbeat(0, 1, 1, 2, 3);
+        assert_eq!(b.send("A", &hb), ["f:a"]);
+        let mut next = Core::new(
+            &Config::parse(&format!("{blocking}[endpoints.x]\nlink = \"udpout:127.0.0.1:99\"\n")).unwrap().config,
+        )
+        .unwrap();
+        next.adopt(std::mem::replace(&mut b.core, Core::new(&Config::default()).unwrap()));
+        b.core = next;
+        assert_eq!(b.send("A", &hb), ["f:a"], "still through the program right after the change");
+        assert_eq!(b.core.snapshot(b.now).passes[0].sent, 2);
+        // moved to another address, it is a program not yet known to work
+        let mut moved =
+            Core::new(&Config::parse(&blocking.replace("127.0.0.1:7", "127.0.0.1:77")).unwrap().config).unwrap();
+        moved.adopt(std::mem::replace(&mut b.core, Core::new(&Config::default()).unwrap()));
+        b.core = moved;
+        assert_eq!(b.send("A", &hb), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn nothing_comes_out_of_a_program_onto_a_disabled_route() {
+        let hb = heartbeat(0, 1, 1, 2, 3);
+        for off in ["[[route]]\npath = \"A -> C\"\nenabled = false\n", "[endpoints.C]\nenabled = false\n"] {
+            let mut b = Bench::new(VIA);
+            b.pump(1_500, &["f"]);
+            let text =
+                if off.starts_with("[endpoints") { VIA.replace("[endpoints.C]\n", off) } else { format!("{VIA}{off}") };
+            let mut next = Core::new(&Config::parse(&text).unwrap().config).unwrap();
+            next.adopt(std::mem::replace(&mut b.core, Core::new(&Config::default()).unwrap()));
+            b.core = next;
+            assert_eq!(b.send("f:b", &hb), [] as [&str; 0], "{off}");
+        }
     }
 }

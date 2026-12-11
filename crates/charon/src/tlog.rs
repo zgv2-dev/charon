@@ -11,13 +11,15 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::frame::{frames, parse_one};
 
 /// A recording is cut into files of this size.
 const ROTATE: u64 = 256 * 1024 * 1024;
+/// After a file couldn't be made or written, its frames are dropped this long before the next try.
+const RETRY: Duration = Duration::from_secs(10);
 /// Frames waiting to be written; past this they are dropped and counted.
 const QUEUE: usize = 8192;
 
@@ -77,7 +79,7 @@ fn stamp(at: SystemTime) -> String {
     format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-/// How much may pile up in the folder: the oldest `.tlog` files go first.
+/// How much may pile up in the folder: the oldest of Charon's own `.tlog` files go first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Limits {
     pub dir: PathBuf,
@@ -85,13 +87,13 @@ pub struct Limits {
     pub max_total_bytes: u64,
 }
 
-/// Deletes the oldest `.tlog` files until there is room for one more within the limits. Files in `keep` (the
+/// Deletes the oldest tlogs Charon made until there is room for one more within the limits. Files in `keep` (the
 /// ones being written) stay.
 pub fn prune(limits: &Limits, keep: &[PathBuf]) {
     let Ok(entries) = std::fs::read_dir(&limits.dir) else { return };
     let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
         .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("tlog")))
+        .filter(|e| e.file_name().to_str().is_some_and(ours))
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             Some((meta.modified().ok()?, meta.len(), e.path()))
@@ -115,6 +117,19 @@ pub fn prune(limits: &Limits, keep: &[PathBuf]) {
     }
 }
 
+/// Whether a file name is one [`Tlog::create`] makes: `<name>-YYYYMMDD-HHMMSS.tlog` or `...-HHMMSS-<n>.tlog`.
+/// Other programs' tlogs in the same folder are not Charon's to delete.
+fn ours(file: &str) -> bool {
+    let Some(stem) = file.strip_suffix(".tlog") else { return false };
+    let digits =
+        |s: &str, n: std::ops::RangeInclusive<usize>| n.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = stem.rsplit('-').peekable();
+    // the counter of a second file in the same second
+    parts.next_if(|p| digits(p, 1..=3));
+    let (time, date, name) = (parts.next(), parts.next(), parts.next());
+    time.is_some_and(|t| digits(t, 6..=6)) && date.is_some_and(|d| digits(d, 8..=8)) && name.is_some()
+}
+
 /// Name -> the file being written and its size.
 type Files = Arc<Mutex<HashMap<Arc<str>, (PathBuf, u64)>>>;
 
@@ -136,9 +151,14 @@ impl Recorder {
             .name("charon-tlog".into())
             .spawn(move || {
                 let mut open: HashMap<Arc<str>, (Tlog, u64)> = HashMap::new();
-                let mut failed: Vec<Arc<str>> = Vec::new();
+                // names whose file couldn't be made or written, and when to try again: a full disk must not
+                // turn into a new empty file and a warning for every frame
+                let mut failed: HashMap<Arc<str>, Instant> = HashMap::new();
                 // ends when the Recorder, the only sender, is dropped
                 for (name, data, at) in rx {
+                    if failed.get(&name).is_some_and(|until| Instant::now() < *until) {
+                        continue;
+                    }
                     if open.get(&name).is_some_and(|(_, written)| *written >= ROTATE) {
                         open.remove(&name);
                     }
@@ -148,14 +168,11 @@ impl Recorder {
                         match Tlog::create(&lim.dir, &name) {
                             Ok(t) => {
                                 tracing::info!("{name}: recording to {}", t.path().display());
-                                failed.retain(|f| *f != name);
                                 open.insert(name.clone(), (t, 0));
                             }
                             Err(e) => {
-                                // once per name until it works again, not once per frame
-                                if !failed.contains(&name) {
+                                if failed.insert(name.clone(), Instant::now() + RETRY).is_none() {
                                     tracing::warn!("{name}: can't record to {}: {e}", lim.dir.display());
-                                    failed.push(name.clone());
                                 }
                                 continue;
                             }
@@ -165,11 +182,18 @@ impl Recorder {
                     match tlog.write(&data, at) {
                         Ok(n) => {
                             *written += n;
+                            failed.remove(&name);
                             shown.lock().unwrap().insert(name, (tlog.path().to_path_buf(), *written));
                         }
                         Err(e) => {
-                            tracing::warn!("{name}: tlog write failed: {e}");
-                            open.remove(&name);
+                            if failed.insert(name.clone(), Instant::now() + RETRY).is_none() {
+                                tracing::warn!("{name}: tlog write failed: {e}");
+                            }
+                            if let Some((tlog, 0)) = open.remove(&name) {
+                                // nothing ever got into it: don't leave an empty file to count against the limits
+                                let _ = std::fs::remove_file(tlog.path());
+                            }
+                            shown.lock().unwrap().remove(&name);
                         }
                     }
                 }
@@ -255,8 +279,18 @@ mod tests {
             f.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
             path
         };
-        let (old, mid, new) = (file("a.tlog", 300), file("b.tlog", 200), file("c.tlog", 100));
-        let other = file("notes.txt", 999);
+        let (old, mid, new) = (
+            file("a-20261211-070000.tlog", 300),
+            file("b-c-20261211-070001-2.tlog", 200),
+            file("c-20261211-070002.tlog", 100),
+        );
+        // not ours: another program's logs in the same folder, older than everything
+        let others = [
+            file("notes.txt", 999),
+            file("2026-12-11 07-20-00.tlog", 999),
+            file("flight.TLOG", 999),
+            file("x-1.tlog", 999),
+        ];
         let limits = |max_files, max_total_bytes| Limits { dir: dir.path().into(), max_files, max_total_bytes };
         prune(&limits(10, 10_000), &[]);
         assert!(old.exists(), "within both limits: nothing goes");
@@ -264,7 +298,8 @@ mod tests {
         assert!(!old.exists() && mid.exists(), "room for one more file");
         prune(&limits(10, 150), std::slice::from_ref(&mid));
         assert!(mid.exists() && !new.exists(), "over the size limit; the open file stays");
-        assert!(other.exists());
+        prune(&limits(0, 0), &[]);
+        assert!(!mid.exists() && others.iter().all(|o| o.exists()), "only what Charon recorded is ever deleted");
     }
 
     #[test]

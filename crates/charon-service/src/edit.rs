@@ -25,7 +25,7 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String, String> {
             }
             let mut legs = legs(&doc);
             legs.retain(|(from, to)| from != name && to != name);
-            set_legs(&mut doc, &legs);
+            set_legs(&mut doc, &legs)?;
             for (_, e) in endpoints(&mut doc)?.iter_mut() {
                 if let Some(group) = e.get_mut("group").and_then(Item::as_array_mut) {
                     group.retain(|m| m.as_str() != Some(name));
@@ -63,7 +63,7 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String, String> {
                     legs.push(leg);
                 }
             }
-            set_legs(&mut doc, &legs);
+            set_legs(&mut doc, &legs)?;
         }
         Edit::RouteRemove { path } => {
             let (from, to, both) = split_path(path)?;
@@ -74,7 +74,7 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String, String> {
             if legs.len() == before {
                 return Err(format!("there is no route {path}"));
             }
-            set_legs(&mut doc, &legs);
+            set_legs(&mut doc, &legs)?;
         }
         Edit::DetailSet { path, key, value } => {
             let wanted = split_path(path)?;
@@ -151,41 +151,42 @@ fn legs(doc: &DocumentMut) -> Vec<(String, String)> {
 /// Rewrites `routes` to stand for exactly `legs`, touching as few entries as it can: an entry whose legs all
 /// remain stays as it was written; `A <-> C` that lost a leg becomes the other one; new legs are added at the
 /// end, joined into `<->` where both directions are new. `[[route]]` entries follow their routes.
-fn set_legs(doc: &mut DocumentMut, legs: &[(String, String)]) {
+fn set_legs(doc: &mut DocumentMut, legs: &[(String, String)]) -> Result<(), String> {
     let has = |from: &str, to: &str| legs.iter().any(|(f, t)| f == from && t == to);
     let old: Vec<String> = doc
         .get("routes")
         .and_then(Item::as_array)
         .into_iter()
         .flat_map(Array::iter)
-        .filter_map(|v| v.as_str().map(str::to_string))
+        .map(|v| v.as_str().unwrap_or_default().to_string())
         .collect();
     let mut written: Vec<(String, String)> = Vec::new();
-    let mut entries: Vec<String> = Vec::new();
-    for text in old {
-        let Ok((from, to, both)) = split_path(&text) else {
-            entries.push(text); // not ours to judge here: loading the config will say what is wrong with it
+    // what each entry of the list becomes (`None`: it goes), then the entries to add
+    let mut entries: Vec<Option<String>> = Vec::new();
+    for text in &old {
+        let Ok((from, to, both)) = split_path(text) else {
+            entries.push(Some(text.clone())); // not ours to judge here: loading the config will say what is wrong
             continue;
         };
         let (forward, back) = (has(&from, &to), both && has(&to, &from));
         match (forward, back) {
             (true, true) => {
-                entries.push(text);
+                entries.push(Some(text.clone()));
                 written.extend(pairs(&from, &to, true));
             }
             (true, false) if !both => {
-                entries.push(text);
+                entries.push(Some(text.clone()));
                 written.push((from, to));
             }
             (true, false) => {
-                entries.push(format!("{from} -> {to}"));
+                entries.push(Some(format!("{from} -> {to}")));
                 written.push((from, to));
             }
             (false, true) => {
-                entries.push(format!("{to} -> {from}"));
+                entries.push(Some(format!("{to} -> {from}")));
                 written.push((to, from));
             }
-            (false, false) => {}
+            (false, false) => entries.push(None),
         }
     }
     let new: Vec<&(String, String)> = legs.iter().filter(|l| !written.contains(l)).collect();
@@ -196,38 +197,66 @@ fn set_legs(doc: &mut DocumentMut, legs: &[(String, String)]) {
         }
         let (from, to) = (&leg.0, &leg.1);
         if let Some(back) = new.iter().find(|l| l.0 == *to && l.1 == *from) {
-            entries.push(format!("{from} <-> {to}"));
+            entries.push(Some(format!("{from} <-> {to}")));
             done.push(back);
-        } else if let Some(at) = entries.iter().position(|e| *e == format!("{to} -> {from}")) {
+        } else if let Some(at) = entries.iter().position(|e| e.as_deref() == Some(&format!("{to} -> {from}"))) {
             // the other direction is there already: the two become one two-way route
-            entries[at] = format!("{to} <-> {from}");
+            entries[at] = Some(format!("{to} <-> {from}"));
         } else {
-            entries.push(format!("{from} -> {to}"));
+            entries.push(Some(format!("{from} -> {to}")));
         }
         done.push(leg);
     }
-    let mut array = Array::new();
-    for e in &entries {
-        array.push(e.as_str());
+    // a two-way route with programs on it can't lose its left-to-right leg: the leg that stays crosses them from
+    // side b to side a, and a one-way route is always written from side a
+    for t in doc.get("route").and_then(Item::as_array_of_tables).into_iter().flatten() {
+        let Some((from, to, true)) = t.get("path").and_then(Item::as_str).and_then(|p| split_path(p).ok()) else {
+            continue;
+        };
+        let via = t.get("via").and_then(Item::as_array).is_some_and(|v| !v.is_empty());
+        if via && !has(&from, &to) && has(&to, &from) {
+            return Err(format!(
+                "{to} -> {from} goes through the programs of \"{from} <-> {to}\" backwards, which a one-way route can't say; \
+                 take `via` off that route first, or remove both directions"
+            ));
+        }
     }
     match doc.get_mut("routes").and_then(Item::as_array_mut) {
         Some(existing) => {
-            // keep the list's own look (one per line or not) by changing it in place
+            // change the list in place: entries that stay keep their comments and the list keeps its look
             let multiline =
                 existing.iter().any(|v| v.decor().prefix().and_then(|p| p.as_str()).is_some_and(|p| p.contains('\n')));
-            existing.clear();
-            for e in &entries {
-                existing.push(e.as_str());
+            for (i, entry) in entries.iter().enumerate().take(old.len()) {
+                let Some(text) = entry else { continue };
+                if *text != old[i] {
+                    let decor = existing.get(i).expect("same list").decor().clone();
+                    let mut v = Value::from(text.as_str());
+                    *v.decor_mut() = decor;
+                    existing.replace_formatted(i, v);
+                }
+            }
+            for i in (0..old.len()).rev() {
+                if entries[i].is_none() {
+                    existing.remove(i);
+                }
+            }
+            for text in entries.iter().skip(old.len()).flatten() {
+                existing.push(text.as_str());
+                if multiline {
+                    let last = existing.len() - 1;
+                    existing.get_mut(last).expect("just pushed").decor_mut().set_prefix("\n    ");
+                }
             }
             if multiline {
-                for v in existing.iter_mut() {
-                    v.decor_mut().set_prefix("\n    ");
+                if existing.trailing().as_str().is_none_or(|t| !t.contains('\n')) {
+                    existing.set_trailing("\n");
                 }
-                existing.set_trailing("\n");
                 existing.set_trailing_comma(true);
             }
         }
         None => {
+            let mut array = Array::new();
+            entries.iter().flatten().for_each(|e| array.push(e.as_str()));
             doc.insert("routes", Item::Value(Value::Array(array)));
         }
     }
@@ -247,13 +276,6 @@ fn set_legs(doc: &mut DocumentMut, legs: &[(String, String)]) {
                 let forward = has(&from, &to);
                 let path = if forward { format!("{from} -> {to}") } else { format!("{to} -> {from}") };
                 t.insert("path", value(path));
-                if !forward && let Some(via) = t.get_mut("via").and_then(Item::as_array_mut) {
-                    // via is written in the direction of the path, which has just turned around
-                    let mut reversed: Vec<String> = via.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
-                    reversed.reverse();
-                    via.clear();
-                    reversed.iter().for_each(|v| via.push(v.as_str()));
-                }
                 keep.push(i);
             }
         }
@@ -267,6 +289,7 @@ fn set_legs(doc: &mut DocumentMut, legs: &[(String, String)]) {
     if empty {
         doc.remove("route");
     }
+    Ok(())
 }
 
 /// An `endpoints` table emptied by a removal would print as a bare header.
@@ -339,14 +362,10 @@ block_msgs = ["RC_CHANNELS_RAW"]
 
     #[test]
     fn two_way_detail_follows_the_leg_that_is_left() {
-        let text = format!(
-            "{}\n[endpoints.f]\npassthrough = {{ a = \"udpout:127.0.0.1:7\", b = \"udpin:127.0.0.1:8\" }}\n[endpoints.g]\npassthrough = {{ a = \"udpout:127.0.0.1:17\", b = \"udpin:127.0.0.1:18\" }}\n[[route]]\npath = \"A <-> C\"\nvia = [\"f\", \"g\"]\n",
-            BASE
-        );
+        let text = format!("{BASE}\n[[route]]\npath = \"A <-> C\"\nblock_src_sys = [7]\n");
         let out = run(&text, Edit::RouteRemove { path: "A -> C".into() });
-        assert!(out.contains("path = \"C -> A\"\nvia = [\"g\", \"f\"]"), "{out}");
-        let c = Config::parse(&out).unwrap().config;
-        assert_eq!(c.legs.iter().find(|l| l.from == "C").unwrap().via, ["g", "f"]);
+        assert!(out.contains("path = \"C -> A\"\nblock_src_sys = [7]"), "{out}");
+        Config::parse(&out).unwrap();
     }
 
     #[test]
@@ -406,5 +425,35 @@ block_msgs = ["RC_CHANNELS_RAW"]
         );
         let out = run(&text, Edit::RouteAdd { path: "C -> D".into() });
         assert!(out.contains("routes = [\n    \"A <-> C\",\n    \"A -> D\",\n    \"C -> D\",\n]"), "{out}");
+    }
+
+    #[test]
+    fn comments_inside_the_route_list_survive() {
+        let text = "routes = [\n    \"A <-> C\", # main\n    # the tap is for the logger\n    \"A -> D\",\n]\n\
+                    [endpoints.A]\nlink = \"udpin:0.0.0.0:1\"\n[endpoints.C]\nlink = \"udpout:127.0.0.1:2\"\n\
+                    [endpoints.D]\nlink = \"udpout:127.0.0.1:3\"\n";
+        let out = run(text, Edit::RouteAdd { path: "C -> D".into() });
+        assert!(out.starts_with("routes = [\n    \"A <-> C\", # main\n    # the tap is for the logger\n    \"A -> D\",\n    \"C -> D\",\n]\n"), "{out}");
+        let out = run(&out, Edit::RouteRemove { path: "C -> A".into() });
+        assert!(out.starts_with("routes = [\n    \"A -> C\", # main\n    # the tap is for the logger\n    \"A -> D\",\n    \"C -> D\",\n]\n"), "{out}");
+        let out = run(&out, Edit::RouteRemove { path: "C -> D".into() });
+        assert!(
+            out.contains("# main") && out.contains("# the tap is for the logger") && !out.contains("C -> D"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_route_through_a_program_cannot_be_left_running_backwards() {
+        let text = "routes = [\"C <-> A\"]\n[endpoints.A]\nlink = \"udpin:0.0.0.0:1\"\n[endpoints.C]\nlink = \"udpout:127.0.0.1:2\"\n\
+                    [endpoints.f]\npassthrough = { a = \"udpout:127.0.0.1:7\", b = \"udpin:127.0.0.1:8\" }\n\
+                    [[route]]\npath = \"C <-> A\"\nvia = [\"f\"]\n";
+        let refused = apply(text, &Edit::RouteRemove { path: "C -> A".into() }).unwrap_err();
+        assert!(refused.contains("backwards"), "{refused}");
+        // the other leg keeps its direction through the program
+        let out = run(text, Edit::RouteRemove { path: "A -> C".into() });
+        assert!(out.contains("routes = [\"C -> A\"]") && out.contains("path = \"C -> A\"\nvia = [\"f\"]"), "{out}");
+        let out = run(text, Edit::RouteRemove { path: "A <-> C".into() });
+        assert!(!out.contains("via"), "{out}");
     }
 }

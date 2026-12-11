@@ -140,6 +140,75 @@ async fn an_armed_vehicle_needs_force_and_untouched_routes_do_not() {
 }
 
 #[tokio::test]
+async fn while_armed_a_failed_change_changes_nothing_and_a_hand_edit_waits() {
+    let (gcs, gcs_addr) = socket().await;
+    let (probe, fc_port) = socket().await;
+    drop(probe);
+    let text = format!(
+        "routes = [\"fc <-> gcs\"]\n[endpoints.fc]\nlink = \"udpin:{fc_port}\"\n[endpoints.gcs]\nlink = \"udpout:{gcs_addr}\"\n"
+    );
+    let (svc, mut client) = service(Some(&text)).await;
+    let file = svc.dir.path().join("charon.toml");
+    let (fc, _) = socket().await;
+    fc.send_to(&heartbeat_armed(0, 1, 1, true), fc_port).await.unwrap();
+    let mut buf = [0u8; 512];
+    timeout(WAIT, gcs.recv_from(&mut buf)).await.unwrap().unwrap();
+
+    // an unrelated endpoint on an address this machine doesn't have: the change fails, and nothing else moves
+    let bad = format!("{text}[endpoints.x]\nlink = \"udpin:203.0.113.7:14999\"\n");
+    let failed = client.request(&Request::ConfigSet { text: bad, force: false }).await.unwrap();
+    assert!(matches!(failed, Response::Error { .. }), "{failed:?}");
+    let s = status(&mut client).await;
+    assert_eq!(s.snapshot.endpoints.iter().find(|e| e.name == "fc").unwrap().systems[0].armed, Some(true));
+    assert!(
+        s.snapshot
+            .links
+            .iter()
+            .all(|l| matches!(l.state, Some(charon::link::State::Listening { .. } | charon::link::State::Connected)))
+    );
+    let refused = edit(&mut client, Edit::RouteRemove { path: "gcs -> fc".into() }, false).await;
+    assert_eq!(refused, Response::Armed { endpoints: vec!["fc".into()] }, "still known to be armed");
+    // the other end of its route counts too
+    let refused = edit(
+        &mut client,
+        Edit::EndpointSet { name: "gcs".into(), key: "enabled".into(), value: Some("false".into()) },
+        false,
+    )
+    .await;
+    assert_eq!(refused, Response::Armed { endpoints: vec!["fc".into()] });
+
+    // by hand: the change waits, and an edit through the service would overwrite it, so that is refused
+    std::fs::write(&file, text.replace("fc <-> gcs", "fc -> gcs")).unwrap();
+    let s = timeout(WAIT, async {
+        loop {
+            let s = status(&mut client).await;
+            if !s.file_errors.is_empty() {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the held change was never reported");
+    assert!(s.file_errors[0].text.contains("waits") && s.file_errors[0].text.contains("fc"), "{:?}", s.file_errors);
+    assert_eq!(s.snapshot.legs.len(), 2, "not applied");
+    let refused =
+        edit(&mut client, Edit::EndpointAdd { name: "log".into(), link: "udpout:127.0.0.1:9".into() }, true).await;
+    assert!(matches!(&refused, Response::Error { text } if text.contains("isn't what is running")), "{refused:?}");
+    // on disarm it loads by itself
+    fc.send_to(&heartbeat_armed(1, 1, 1, false), fc_port).await.unwrap();
+    timeout(WAIT, async {
+        while status(&mut client).await.snapshot.legs.len() != 1 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the change never loaded after disarm");
+    assert!(status(&mut client).await.file_errors.is_empty());
+    svc.finish().await;
+}
+
+#[tokio::test]
 async fn a_file_changed_by_hand_is_picked_up_and_a_broken_one_is_not() {
     let (gcs, gcs_addr) = socket().await;
     let base = format!("[endpoints.fc]\nlink = \"udpin:127.0.0.1:0\"\n[endpoints.gcs]\nlink = \"udpout:{gcs_addr}\"\n");

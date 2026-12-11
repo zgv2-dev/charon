@@ -174,7 +174,7 @@ pub struct Router {
 
 impl Router {
     /// Opens every link and starts routing. A listening port that another program holds doesn't stop the rest:
-    /// that link keeps trying and shows as retrying in the snapshot.
+    /// that link keeps trying and shows as retrying in the snapshot. A link that can't be opened at all is an error.
     pub async fn start(config: Config) -> io::Result<Router> {
         let core = Core::new(&Config::default()).map_err(io::Error::other)?;
         let (events, _) = broadcast::channel(256);
@@ -189,40 +189,47 @@ impl Router {
         Ok(router)
     }
 
-    /// Switches to a new config. Links whose name and address didn't change stay open, and what the engine had
-    /// learned (where systems are, who is armed) is kept. If a link can't be opened at all, the error is returned
-    /// and nothing is routed until a config that opens is applied.
+    /// Switches to a new config. Links whose address didn't change stay open, and what the engine had learned
+    /// (where systems are, who is armed, which programs pass frames) is kept. New links are opened before anything
+    /// is taken away: if one can't be opened, the error is returned and the old config keeps running untouched.
     pub async fn apply(&self, config: Config) -> io::Result<()> {
         let _one_at_a_time = self.inner.applying.lock().await;
         let mut core = Core::new(&config).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        // take the old links out; from here until the swap their frames go nowhere
-        let mut old: Vec<Open> = {
-            let mut s = self.inner.state.lock().unwrap();
-            let old: Vec<Open> = s.links.drain(..).flatten().collect();
-            old.iter().for_each(|o| o.port.store(DETACHED, Ordering::Relaxed));
-            old
+        let wanted: Vec<(String, Addr, bool)> = core
+            .ports()
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.name.clone(), p.addr.clone(), core.port_enabled(i)))
+            .collect();
+        // which open link each wanted one takes over: the same name and address, or failing that the same address
+        // (a renamed endpoint). Only this function changes the table, so it can be read now and swapped later.
+        let open: Vec<(usize, String, Addr)> = {
+            let s = self.inner.state.lock().unwrap();
+            let open = s.links.iter().enumerate();
+            open.filter_map(|(i, o)| o.as_ref().map(|o| (i, o.name.clone(), o.link.addr.clone()))).collect()
         };
-        let mut links: Vec<Option<Open>> = Vec::new();
-        let mut failed = None;
-        let wanted: Vec<(usize, String, Addr)> =
-            core.ports().iter().enumerate().map(|(i, p)| (i, p.name.clone(), p.addr.clone())).collect();
-        // close what is going away first: a new link may want the same port
-        let (keep, close): (Vec<Open>, Vec<Open>) = old.drain(..).partition(|o| {
-            wanted.iter().any(|(i, name, addr)| core.port_enabled(*i) && *name == o.name && *addr == o.link.addr)
-        });
-        for o in close {
-            o.link.close().await;
+        let mut takes: Vec<Option<usize>> = vec![None; wanted.len()];
+        for exact in [true, false] {
+            for (w, (name, addr, enabled)) in wanted.iter().enumerate() {
+                if !enabled || takes[w].is_some() {
+                    continue;
+                }
+                // two links on port 0 have the same address and nothing else in common
+                let any_port = matches!(addr, Addr::UdpIn(a) | Addr::TcpServer(a) if a.port() == 0);
+                let found = open.iter().find(|(i, n, a)| {
+                    a == addr && (*n == *name) == exact && (exact || !any_port) && !takes.contains(&Some(*i))
+                });
+                takes[w] = found.map(|(i, ..)| *i);
+            }
         }
-        let mut keep: Vec<Option<Open>> = keep.into_iter().map(Some).collect();
-        for (i, name, addr) in wanted {
-            if !core.port_enabled(i) || failed.is_some() {
-                links.push(None);
+        let mut opened: Vec<Option<Open>> = Vec::new();
+        let mut failed = None;
+        for (w, (name, addr, enabled)) in wanted.iter().enumerate() {
+            if !enabled || takes[w].is_some() || failed.is_some() {
+                opened.push(None);
                 continue;
             }
-            if let Some(o) = keep.iter_mut().find(|o| o.as_ref().is_some_and(|o| o.name == name)) {
-                links.push(o.take());
-                continue;
-            }
+            // until the swap its frames go nowhere
             let port = Arc::new(AtomicUsize::new(DETACHED));
             let (weak, at) = (Arc::downgrade(&self.inner), port.clone());
             let on_rx: link::OnReceive = Arc::new(move |data, peer| {
@@ -234,29 +241,46 @@ impl Router {
                 Ok(link) => {
                     tracing::info!("{name}: {addr}");
                     let last_state = link.state();
-                    links.push(Some(Open { name, link, port, last_state }));
+                    opened.push(Some(Open { name: name.clone(), link, port, last_state }));
                 }
                 Err(e) => {
                     failed = Some(io::Error::new(e.kind(), format!("{name} ({addr}): {e}")));
-                    links.push(None);
+                    opened.push(None);
                 }
             }
         }
-        let mut s = self.inner.state.lock().unwrap();
         if let Some(e) = failed {
-            // nothing is routed until a config that opens is applied; say so rather than run half of one
-            s.core = Core::new(&Config::default()).map_err(io::Error::other)?;
-            *self.inner.config.lock().unwrap() = Config::default();
+            for o in opened.into_iter().flatten() {
+                o.link.close().await;
+            }
             return Err(e);
         }
-        core.adopt(std::mem::replace(&mut s.core, Core::new(&Config::default()).map_err(io::Error::other)?));
-        s.core = core;
-        for (i, open) in links.iter().enumerate() {
-            if let Some(open) = open {
-                open.port.store(i, Ordering::Relaxed);
+        let close: Vec<Open> = {
+            let mut s = self.inner.state.lock().unwrap();
+            let mut old: Vec<Option<Open>> = std::mem::take(&mut s.links);
+            let mut links: Vec<Option<Open>> = Vec::new();
+            for (w, (name, ..)) in wanted.iter().enumerate() {
+                let mut link = match takes[w] {
+                    Some(i) => old[i].take(),
+                    None => opened[w].take(),
+                };
+                if let Some(open) = &mut link {
+                    open.name = name.clone();
+                    open.port.store(w, Ordering::Relaxed);
+                }
+                links.push(link);
             }
+            let close: Vec<Open> = old.into_iter().flatten().collect();
+            close.iter().for_each(|o| o.port.store(DETACHED, Ordering::Relaxed));
+            core.adopt(std::mem::replace(&mut s.core, Core::new(&Config::default()).map_err(io::Error::other)?));
+            s.core = core;
+            s.links = links;
+            close
+        };
+        for o in close {
+            o.link.close().await;
         }
-        s.links = links;
+        let mut s = self.inner.state.lock().unwrap();
         let limits = Limits {
             dir: config.tlog.dir.clone().unwrap_or_else(|| crate::platform::data_dir().join("tlogs")),
             max_files: config.tlog.max_files,

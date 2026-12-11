@@ -69,7 +69,7 @@ charon ctl watch                          # events as they happen
 charon ctl stop
 ```
 
-Every change is checked first and refused with the line of each problem if it doesn't load; then it is applied and written to `charon.toml`, keeping the file's comments. Links whose name and address didn't change stay open. A change that touches an endpoint carrying an armed vehicle is refused unless `--force` is given. A file edited by hand is picked up within a second; if it doesn't load, the last good config keeps running and `status` says why.
+Every change is checked first and refused with the line of each problem if it doesn't load; then it is applied and written to `charon.toml`, keeping the file's comments. Links whose address didn't change stay open, and a change whose new links can't be opened changes nothing. A change that reaches an armed vehicle (its endpoint, a route it is on, the endpoint at the other end, or a program on that route) is refused unless `--force` is given. A file edited by hand is picked up within two seconds; if it doesn't load, the last good config keeps running and `status` says why. A hand edit that reaches an armed vehicle waits until it disarms (`charon ctl apply FILE --force` loads it now), and `ctl` edits are refused while the file holds a change that isn't running.
 
 Discovery only looks: what it finds is listed, never routed, and stays listed until `charon ctl discover clear`.
 
@@ -137,7 +137,7 @@ link = "udpin:0.0.0.0:14551"
 tlog = true            # everything received from fc and everything sent to it
 ```
 
-Files are named `<endpoint>-<UTC date>-<time>.tlog`, in the format Mission Planner and QGC read, and are cut at 256 MB.
+Files are named `<endpoint>-<UTC date>-<time>.tlog`, in the format Mission Planner and QGC read, and are cut at 256 MB. When a limit is reached, the oldest of Charon's own recordings go; other `.tlog` files in the folder are never touched.
 
 ## Not built yet
 

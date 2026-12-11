@@ -181,6 +181,48 @@ async fn a_new_config_keeps_links_open_and_what_was_learned() {
 }
 
 #[tokio::test]
+async fn a_config_that_cannot_open_leaves_the_old_one_running() {
+    let (gcs, gcs_addr) = socket().await;
+    let base = format!(
+        "routes = [\"fc <-> gcs\"]\n[endpoints.fc]\nlink = \"udpin:127.0.0.1:0\"\n[endpoints.gcs]\nlink = \"udpout:{gcs_addr}\"\n"
+    );
+    let router = start(&base).await;
+    let before = router.config();
+    let (fc, _) = socket().await;
+    let to_fc = router.local_addr("fc").unwrap();
+    fc.send_to(&heartbeat(0, 1, 1, 2, 3), to_fc).await.unwrap();
+    recv(&gcs).await;
+    // an address this machine doesn't have: the bind fails outright, not "in use"
+    let bad = Config::parse(&format!("{base}[endpoints.x]\nlink = \"udpin:203.0.113.7:14999\"\n")).unwrap().config;
+    assert!(router.apply(bad).await.is_err());
+    assert_eq!(router.config(), before);
+    assert_eq!(router.local_addr("fc"), Some(to_fc), "the listening port was not reopened");
+    let snap = router.snapshot();
+    assert_eq!(snap.endpoints.iter().find(|e| e.name == "fc").unwrap().systems.len(), 1, "what was learned is kept");
+    let hb = heartbeat(1, 1, 1, 2, 3);
+    fc.send_to(&hb, to_fc).await.unwrap();
+    assert_eq!(recv(&gcs).await, hb);
+    router.stop().await;
+}
+
+#[tokio::test]
+async fn a_renamed_endpoint_keeps_its_open_link() {
+    let (gcs, gcs_addr) = socket().await;
+    let text = format!(
+        "routes = [\"fc <-> gcs\"]\n[endpoints.fc]\nlink = \"udpin:127.0.0.1:0\"\n[endpoints.gcs]\nlink = \"udpout:{gcs_addr}\"\n"
+    );
+    let router = start(&text).await;
+    let was = router.local_addr("gcs").unwrap();
+    router.apply(Config::parse(&text.replace("gcs", "ground")).unwrap().config).await.unwrap();
+    assert_eq!(router.local_addr("ground"), Some(was));
+    let (fc, _) = socket().await;
+    let hb = heartbeat(0, 1, 1, 2, 3);
+    fc.send_to(&hb, router.local_addr("fc").unwrap()).await.unwrap();
+    assert_eq!(recv(&gcs).await, hb);
+    router.stop().await;
+}
+
+#[tokio::test]
 async fn a_taken_port_does_not_stop_the_other_links() {
     let (_holder, taken) = socket().await;
     let (gcs, gcs_addr) = socket().await;

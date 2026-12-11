@@ -38,15 +38,20 @@ mod imp {
     pub struct Listener {
         inner: UnixListener,
         path: PathBuf,
+        /// Held for as long as the service runs; the system lets go of it when the process ends, however it ends.
+        _lock: fs::File,
     }
 
     pub fn bind(name: &str) -> io::Result<Listener> {
+        use std::os::fd::AsRawFd;
         let path = Path::new(name);
+        // the lock says who owns the folder: two services starting at once over a socket left by a crash would
+        // otherwise both remove it and both bind
+        let lock = fs::File::options().create(true).truncate(false).write(true).open(path.with_extension("lock"))?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::new(io::ErrorKind::AddrInUse, "a Charon service is already running"));
+        }
         if path.exists() {
-            // a running service answers; a file left by one that crashed doesn't
-            if std::os::unix::net::UnixStream::connect(path).is_ok() {
-                return Err(io::Error::new(io::ErrorKind::AddrInUse, "a Charon service is already running"));
-            }
             fs::remove_file(path)?;
         }
         // nobody else may connect in the moment between bind and chmod either
@@ -55,7 +60,7 @@ mod imp {
         unsafe { libc::umask(old) };
         let inner = inner?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        Ok(Listener { inner, path: path.to_owned() })
+        Ok(Listener { inner, path: path.to_owned(), _lock: lock })
     }
 
     impl Listener {
@@ -209,5 +214,24 @@ mod imp {
                 Err(e) => return Err(e),
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn one_service_per_folder_even_over_a_socket_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = name(dir.path());
+        // what a crashed service leaves: a socket file nobody listens on
+        drop(std::os::unix::net::UnixListener::bind(&name).unwrap());
+        let first = bind(&name).unwrap();
+        let second = bind(&name).map(|_| ()).unwrap_err();
+        assert_eq!(second.kind(), std::io::ErrorKind::AddrInUse);
+        connect(&name).await.expect("the first one still answers");
+        drop(first);
+        bind(&name).expect("free again once it stopped");
     }
 }
