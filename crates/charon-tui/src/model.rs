@@ -30,6 +30,8 @@ pub enum Item {
 pub enum Then {
     /// "name address"
     AddEndpoint,
+    /// "A -> C" or "A <> C"
+    AddRoute,
     /// A name for the discovered link.
     AddFound(String),
     SetLink(String),
@@ -86,6 +88,14 @@ pub const DETAIL_KEYS: [&str; 10] = [
 /// Frames in and out so far, by endpoint name.
 type Counts = HashMap<String, (u64, u64)>;
 
+/// Two endpoints and the routes between them: `forward` from `a` to `b`, `back` from `b` to `a`.
+pub struct Pair<'a> {
+    pub a: &'a str,
+    pub b: &'a str,
+    pub forward: Option<&'a LegStat>,
+    pub back: Option<&'a LegStat>,
+}
+
 pub struct App {
     pub status: Option<Status>,
     /// The running config, for what the counters don't say: addresses, filters, groups.
@@ -98,8 +108,9 @@ pub struct App {
     last: Option<(Instant, Counts)>,
     pub focus: Focus,
     pub item: usize,
-    /// Row (from) and column (to) in the matrix.
-    pub cell: (usize, usize),
+    /// The selected line of the route list, and whether its right-to-left direction is the one picked.
+    pub route: usize,
+    pub back: bool,
     pub found_at: usize,
     pub modal: Option<Modal>,
     /// The last thing the service said about a change, and whether it was a refusal.
@@ -120,7 +131,8 @@ impl Default for App {
             last: None,
             focus: Focus::Endpoints,
             item: 0,
-            cell: (0, 1),
+            route: 0,
+            back: false,
             found_at: 0,
             modal: None,
             message: None,
@@ -158,11 +170,23 @@ impl App {
         self.config.as_ref()?.legs.iter().find(|l| l.from == from && l.to == to)
     }
 
-    /// The matrix cell under the cursor as (from, to); `None` on the diagonal or with fewer than two endpoints.
+    /// The route list: one line per two endpoints with a route between them, in the order the routes appear.
+    pub fn pairs(&self) -> Vec<Pair<'_>> {
+        let mut out: Vec<Pair> = Vec::new();
+        for leg in self.status.iter().flat_map(|s| &s.snapshot.legs) {
+            match out.iter_mut().find(|p| p.a == leg.to && p.b == leg.from) {
+                Some(pair) => pair.back = Some(leg),
+                None => out.push(Pair { a: &leg.from, b: &leg.to, forward: Some(leg), back: None }),
+            }
+        }
+        out
+    }
+
+    /// The picked direction of the selected line as (from, to). There may be no route in that direction yet.
     pub fn selected_leg(&self) -> Option<(&str, &str)> {
-        let e = self.endpoints();
-        let (from, to) = (e.get(self.cell.0)?, e.get(self.cell.1)?);
-        (self.cell.0 != self.cell.1).then_some((from.name.as_str(), to.name.as_str()))
+        let pairs = self.pairs();
+        let pair = pairs.get(self.route)?;
+        Some(if self.back { (pair.b, pair.a) } else { (pair.a, pair.b) })
     }
 
     pub fn armed(&self, endpoint: &EndpointStat) -> bool {
@@ -200,9 +224,9 @@ impl App {
     }
 
     fn clamp(&mut self) {
-        let (items, n) = (self.items().len(), self.endpoints().len());
+        let items = self.items().len();
         self.item = self.item.min(items.saturating_sub(1));
-        self.cell = (self.cell.0.min(n.saturating_sub(1)), self.cell.1.min(n.saturating_sub(1)));
+        self.route = self.route.min(self.pairs().len().saturating_sub(1));
         self.found_at = self.found_at.min(self.found.len().saturating_sub(1));
     }
 
@@ -314,6 +338,8 @@ impl App {
                     return Outcome::Nothing;
                 }
             },
+            Then::AddRoute if text.is_empty() => return Outcome::Nothing,
+            Then::AddRoute => Edit::RouteAdd { path: text.replace("<->", "<>").replace("<>", "<->") },
             Then::AddFound(_) if text.is_empty() => return Outcome::Nothing,
             Then::AddFound(link) => Edit::EndpointAdd { name: text.to_string(), link },
             Then::SetLink(name) => Edit::EndpointSet { name, key: "link".into(), value: Some(text.to_string()) },
@@ -462,30 +488,35 @@ impl App {
                     _ => {}
                 }
             }
-            (Focus::Routes, KeyCode::Up) => self.cell.0 = self.cell.0.saturating_sub(1),
-            (Focus::Routes, KeyCode::Down) => self.cell.0 += 1,
-            (Focus::Routes, KeyCode::Left) => self.cell.1 = self.cell.1.saturating_sub(1),
-            (Focus::Routes, KeyCode::Right) => self.cell.1 += 1,
+            (Focus::Routes, KeyCode::Up) => self.route = self.route.saturating_sub(1),
+            (Focus::Routes, KeyCode::Down) => self.route += 1,
+            (Focus::Routes, KeyCode::Left) => self.back = true,
+            (Focus::Routes, KeyCode::Right) => self.back = false,
+            (Focus::Routes, KeyCode::Char('a')) => {
+                self.modal = Some(Modal::Prompt {
+                    title: "Add route".into(),
+                    hint: "fc -> gcs for one way, fc <> gcs for both".into(),
+                    text: String::new(),
+                    then: Then::AddRoute,
+                });
+            }
             (Focus::Routes, code) => {
                 let Some((from, to)) = self.selected_leg().map(|(f, t)| (f.to_string(), t.to_string())) else {
                     return Outcome::Nothing;
                 };
                 let leg = self.leg(&from, &to);
-                match code {
-                    KeyCode::Char(' ') if leg.is_some_and(|l| l.auto) => {
+                let path = format!("{from} -> {to}");
+                match (code, leg) {
+                    (KeyCode::Char(' ' | 'd') | KeyCode::Enter | KeyCode::Delete, Some(l)) if l.auto => {
                         self.message =
                             Some((format!("{from} and {to} are both auto: they route between themselves"), true));
                     }
-                    KeyCode::Char(' ') if leg.is_some() => {
-                        return edit(Edit::RouteRemove { path: format!("{from} -> {to}") });
+                    (KeyCode::Char('b'), None) => return edit(Edit::RouteAdd { path }),
+                    (KeyCode::Char('d') | KeyCode::Delete, Some(_)) => return edit(Edit::RouteRemove { path }),
+                    (KeyCode::Char(' '), Some(l)) => {
+                        return self.detail(&from, &to, "enabled", l.enabled.then(|| "false".to_string()));
                     }
-                    KeyCode::Char(' ') => return edit(Edit::RouteAdd { path: format!("{from} -> {to}") }),
-                    KeyCode::Char('b') if leg.is_none() && self.leg(&to, &from).is_none() => {
-                        return edit(Edit::RouteAdd { path: format!("{from} <-> {to}") });
-                    }
-                    KeyCode::Enter if leg.is_some_and(|l| !l.auto) => {
-                        self.modal = Some(Modal::Route { from, to, row: 0 })
-                    }
+                    (KeyCode::Enter, Some(_)) => self.modal = Some(Modal::Route { from, to, row: 0 }),
                     _ => {}
                 }
             }
@@ -533,17 +564,31 @@ mod tests {
     }
 
     #[test]
-    fn space_adds_and_removes_one_direction() {
+    fn the_route_list_pairs_directions_and_keys_act_on_the_picked_one() {
         let mut app = sample::app();
         app.focus = Focus::Routes;
-        app.cell = (1, 0);
-        assert_eq!(edit(press(&mut app, KeyCode::Char(' '))), Edit::RouteRemove { path: "gcs -> fc".into() });
-        app.cell = (3, 0);
-        assert_eq!(edit(press(&mut app, KeyCode::Char(' '))), Edit::RouteAdd { path: "logger -> fc".into() });
-        app.cell = (1, 2);
-        assert_eq!(edit(press(&mut app, KeyCode::Char('b'))), Edit::RouteAdd { path: "gcs <-> planner".into() });
-        app.cell = (2, 2);
-        assert_eq!(press(&mut app, KeyCode::Char(' ')), Outcome::Nothing, "the diagonal is no route");
+        let lines: Vec<(String, bool, bool)> =
+            app.pairs().iter().map(|p| (format!("{} {}", p.a, p.b), p.forward.is_some(), p.back.is_some())).collect();
+        assert_eq!(
+            lines,
+            [
+                ("fc gcs".to_string(), true, true),
+                ("fc planner".to_string(), true, true),
+                ("fc logger".to_string(), true, false)
+            ]
+        );
+        press(&mut app, KeyCode::Left);
+        assert_eq!(edit(press(&mut app, KeyCode::Char('d'))), Edit::RouteRemove { path: "gcs -> fc".into() });
+        let off = Edit::DetailSet { path: "gcs -> fc".into(), key: "enabled".into(), value: Some("false".into()) };
+        assert_eq!(edit(press(&mut app, KeyCode::Char(' '))), off);
+        app.route = 2;
+        assert_eq!(press(&mut app, KeyCode::Enter), Outcome::Nothing, "no route from logger to fc to open");
+        assert_eq!(edit(press(&mut app, KeyCode::Char('b'))), Edit::RouteAdd { path: "logger -> fc".into() });
+        press(&mut app, KeyCode::Char('a'));
+        for c in "gcs <> planner".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(edit(press(&mut app, KeyCode::Enter)), Edit::RouteAdd { path: "gcs <-> planner".into() });
     }
 
     #[test]
@@ -562,7 +607,8 @@ mod tests {
     fn route_settings_are_typed_as_plain_words() {
         let mut app = sample::app();
         app.focus = Focus::Routes;
-        app.cell = (2, 0);
+        app.route = 1;
+        app.back = true;
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down);

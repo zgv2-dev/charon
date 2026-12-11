@@ -274,58 +274,80 @@ fn draw_endpoints(buf: &mut Buffer, area: Rect, app: &App) {
     }
 }
 
+/// The arrow between two endpoints: `->` `<-` `<>` for the directions that exist, with `!` on a direction
+/// that exists but is switched off: `!>`, `<!`, `< !>`.
+pub fn arrow(forward: Option<bool>, back: Option<bool>) -> String {
+    let (left, right) = (back.map(|on| if on { "<" } else { "<!" }), forward.map(|on| if on { ">" } else { "!>" }));
+    match (left, right) {
+        (None, None) => String::new(),
+        (None, Some(">")) => "->".into(),
+        (None, Some(r)) => r.into(),
+        (Some("<"), None) => "<-".into(),
+        (Some(l), None) => l.into(),
+        (Some("<"), Some(">")) => "<>".into(),
+        (Some(l), Some(r)) => format!("{l} {r}"),
+    }
+}
+
 fn draw_routes(buf: &mut Buffer, area: Rect, app: &App) {
     let focused = app.focus == Focus::Routes;
-    let note = "rows send, columns receive    ■ route  □ off  a auto";
-    let fits = area.width as usize >= note.chars().count() + 7;
-    title(buf, area, "Routes", focused, if fits { note } else { "rows send, columns receive" });
-    let names: Vec<&str> = app.endpoints().iter().map(|e| e.name.as_str()).collect();
-    if names.len() < 2 {
-        buf.set_stringn(area.x, area.y + 1, "Routes need two endpoints.", area.width as usize, dim());
+    title(buf, area, "Routes", focused, "");
+    let pairs = app.pairs();
+    if pairs.is_empty() {
+        buf.set_stringn(area.x, area.y + 1, "None yet. a adds one.", area.width as usize, dim());
         return;
     }
-    let longest = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
-    let head_w = longest.clamp(4, 12) as u16 + 1;
-    // columns narrow down to five letters of a name; past that the matrix scrolls with the cursor
-    let fit = (area.width.saturating_sub(head_w) / names.len() as u16).max(6);
-    let cell_w = fit.min(longest.clamp(3, 8) as u16 + 2);
-    let cols = (((area.width.saturating_sub(head_w)) / cell_w) as usize).max(1);
-    let mut rows = area.height.saturating_sub(2) as usize;
-    if rows < names.len() || cols < names.len() {
-        // one line to say which part is on screen
+    let wide = |names: &mut dyn Iterator<Item = &str>| names.map(|n| n.chars().count()).max().unwrap_or(0).clamp(2, 12);
+    let (a_w, b_w) = (wide(&mut pairs.iter().map(|p| p.a)), wide(&mut pairs.iter().map(|p| p.b)));
+    let mut rows = area.height.saturating_sub(1) as usize;
+    if rows < pairs.len() {
         rows = rows.saturating_sub(1).max(1);
-        let first = |at: usize, shown: usize| at.saturating_sub(shown.saturating_sub(1));
-        let part = |what: &str, at: usize, shown: usize| match shown < names.len() {
-            true => format!("{what} {}-{} of {}   ", first(at, shown) + 1, first(at, shown) + shown, names.len()),
-            false => String::new(),
-        };
-        let text = format!("{}{}", part("rows", app.cell.0, rows), part("columns", app.cell.1, cols));
+        let first = app.route.saturating_sub(rows.saturating_sub(1));
+        let text = format!("{}-{} of {}", first + 1, first + rows, pairs.len());
         buf.set_stringn(area.x, area.bottom().saturating_sub(1), &text, area.width as usize, dim());
     }
-    let (first_row, first_col) =
-        (app.cell.0.saturating_sub(rows.saturating_sub(1)), app.cell.1.saturating_sub(cols.saturating_sub(1)));
-    for (c, name) in names.iter().enumerate().skip(first_col).take(cols) {
-        let x = area.x + head_w + (c - first_col) as u16 * cell_w;
-        let style = if c == app.cell.1 && focused { Style::new() } else { dim() };
-        buf.set_stringn(x + 1, area.y + 1, short(name, cell_w as usize - 1), cell_w as usize - 1, style);
-    }
-    for (r, from) in names.iter().enumerate().skip(first_row).take(rows) {
-        let y = area.y + 2 + (r - first_row) as u16;
-        let style = if r == app.cell.0 && focused { Style::new() } else { dim() };
-        buf.set_stringn(area.x, y, from, head_w as usize - 1, style);
-        for (c, to) in names.iter().enumerate().skip(first_col).take(cols) {
-            let x = area.x + head_w + (c - first_col) as u16 * cell_w;
-            let (mark, style) = match app.leg(from, to) {
-                _ if r == c => ("", dim()),
-                None => ("·", Style::new().fg(LINE)),
-                Some(l) if !l.enabled => ("□", dim()),
-                Some(l) if l.auto => ("a", Style::new()),
-                Some(_) => ("■", Style::new()),
-            };
-            buf.set_stringn(x + 1, y, mark, 1, style);
-            if (r, c) == app.cell {
-                highlight(buf, Rect { x, y, width: 3, height: 1 }, focused);
-            }
+    let first = app.route.saturating_sub(rows.saturating_sub(1));
+    for (row, pair) in pairs.iter().enumerate().skip(first).take(rows) {
+        let y = area.y + 1 + (row - first) as u16;
+        let on = |leg: Option<&charon::core::LegStat>| leg.map(|l| l.enabled);
+        let arrow = arrow(on(pair.forward), on(pair.back));
+        let all_off = [pair.forward, pair.back].into_iter().flatten().all(|l| !l.enabled);
+        let base = if all_off { dim() } else { Style::new() };
+        let mut notes: Vec<String> = Vec::new();
+        if pair.forward.or(pair.back).is_some_and(|l| l.auto) {
+            notes.push("auto".into());
+        }
+        if let Some(via) = app.detail_value(pair.a, pair.b, "via").or_else(|| app.detail_value(pair.b, pair.a, "via")) {
+            notes.push(format!("through {via}"));
+        }
+        let narrowed = |from: &str, to: &str| {
+            crate::model::DETAIL_KEYS
+                .iter()
+                .any(|k| !matches!(*k, "via" | "enabled") && app.detail_value(from, to, k).is_some())
+        };
+        if narrowed(pair.a, pair.b) || narrowed(pair.b, pair.a) {
+            notes.push("filtered".into());
+        }
+        let mut l = Lines { buf, area: Rect { y, height: 1, ..area }, y };
+        l.line(&[
+            (&format!("{:<a_w$}  ", short(pair.a, a_w)), base),
+            (&format!("{arrow:^5}"), if all_off { dim() } else { Style::new().add_modifier(Modifier::BOLD) }),
+            (&format!("  {:<b_w$}  ", short(pair.b, b_w)), base),
+            (&notes.join(", "), dim()),
+        ]);
+        // what each direction carried, at the right edge when there is room
+        let counts = match (pair.forward, pair.back) {
+            (Some(f), Some(b)) => format!("{} >   < {}", num(f.passed), num(b.passed)),
+            (Some(f), None) => format!("{} >", num(f.passed)),
+            (None, Some(b)) => format!("< {}", num(b.passed)),
+            (None, None) => String::new(),
+        };
+        let used = a_w + b_w + 11 + notes.join(", ").chars().count();
+        if used + counts.len() + 2 <= area.width as usize {
+            buf.set_stringn(area.right() - counts.len() as u16, y, &counts, counts.len(), dim());
+        }
+        if row == app.route {
+            highlight(buf, Rect { x: area.x, y, width: area.width, height: 1 }, focused);
         }
     }
 }
@@ -451,7 +473,7 @@ fn draw_route_detail(buf: &mut Buffer, area: Rect, app: &App) {
     title(buf, area, &format!("{from} to {to}"), false, "");
     let mut l = Lines { buf, area, y: area.y + 1 };
     let Some(leg) = app.leg(from, to) else {
-        l.line(&[("No route. Space adds it, b adds both directions.", dim())]);
+        l.line(&[("No route in this direction. b adds it.", dim())]);
         return;
     };
     if leg.auto {
@@ -575,7 +597,9 @@ fn draw_bottom(buf: &mut Buffer, area: Rect, app: &App) {
     buf.set_stringn(area.x, area.y, &text, area.width as usize, style);
     let keys = match app.focus {
         Focus::Endpoints => "a add   Enter address   e on/off   t record   d remove",
-        Focus::Routes => "Space route on/off   b both ways   Enter settings",
+        Focus::Routes => {
+            "a add   d remove   Space on/off   Left/Right direction   b add this direction   Enter settings"
+        }
         Focus::Discovered => "s listen on/off   a add as endpoint   c clear",
     };
     buf.set_stringn(area.x, area.y + 1, keys, area.width as usize, dim());

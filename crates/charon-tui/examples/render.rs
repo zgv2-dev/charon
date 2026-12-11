@@ -29,7 +29,8 @@ fn main() {
 
     let mut app = sample::app();
     app.focus = Focus::Routes;
-    app.cell = (2, 0);
+    app.route = 1;
+    app.back = true;
     shot(dir, "2-routes", 120, 34, &app);
 
     key(&mut app, KeyCode::Enter);
@@ -39,7 +40,7 @@ fn main() {
 
     let mut app = sample::app();
     app.focus = Focus::Routes;
-    app.cell = (1, 0);
+    app.back = true;
     app.on_response(
         &Request::Edit { edit: charon_service::Edit::RouteRemove { path: "gcs -> fc".into() }, force: false },
         charon_service::Response::Armed { endpoints: vec!["fc".into()] },
@@ -80,7 +81,11 @@ fn main() {
     }
     app.focus = Focus::Routes;
     shot(dir, "8-many-start", 120, 34, &app);
-    app.cell = (12, 13);
+    app.route = 12;
+    if let Some(s) = &mut app.status {
+        s.snapshot.legs[4].enabled = false;
+        s.snapshot.legs[3].enabled = false;
+    }
     shot(dir, "9-many-scrolled", 120, 34, &app);
     shot(dir, "10-many-small", 80, 24, &app);
 
