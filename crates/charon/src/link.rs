@@ -26,6 +26,8 @@ use crate::{addr::Addr, core::Peer, platform, stream::Deframer};
 pub const PEER_TTL: Duration = Duration::from_secs(30);
 /// Datagrams waiting to be written; past this they are dropped and counted.
 const QUEUE: usize = 256;
+/// Far ends of one listening UDP port.
+const MAX_PEERS: usize = 64;
 /// Between attempts to reach a TCP server or reopen a serial port.
 const RETRY_MIN: Duration = Duration::from_millis(500);
 const RETRY_MAX: Duration = Duration::from_secs(5);
@@ -288,6 +290,15 @@ async fn udp_in(sock: UdpSocket, mut rx: mpsc::Receiver<Queued>, ctx: Ctx) {
     loop {
         tokio::select! {
             (n, from) = recv(&sock, &mut buf) => {
+                // a far end is someone who has sent MAVLink: anything else would get this endpoint's traffic
+                // for the price of one datagram
+                if !peers.contains_key(&from)
+                    && (peers.len() >= MAX_PEERS
+                        || !crate::frame::frames(&buf[..n]).iter().any(|f| f.crc != crate::frame::Crc::Invalid))
+                {
+                    ctx.counters.lock().unwrap().skipped += n as u64;
+                    continue;
+                }
                 let known = peers.len();
                 let (peer, seen) = peers.entry(from).or_insert_with(|| {
                     next += 1;
@@ -399,6 +410,8 @@ async fn tcp_client(addr: String, mut rx: mpsc::Receiver<Queued>, ctx: Ctx) {
 
 async fn tcp_server(listener: TcpListener, mut rx: mpsc::Receiver<Queued>, ctx: Ctx) {
     let mut clients: Vec<(Peer, mpsc::Sender<Queued>)> = Vec::new();
+    // owned here, so closing the link disconnects its clients
+    let mut tasks = tokio::task::JoinSet::new();
     let next = AtomicU64::new(1);
     // counted by the clients' own tasks too, so a client leaving shows without waiting for the next datagram
     let connected = Arc::new(AtomicUsize::new(0));
@@ -414,7 +427,7 @@ async fn tcp_server(listener: TcpListener, mut rx: mpsc::Receiver<Queued>, ctx: 
                     let n = connected.fetch_add(1, Ordering::Relaxed) + 1;
                     ctx.set(State::Listening { peers: n });
                     let (ctx, connected) = (ctx.clone(), connected.clone());
-                    tokio::spawn(async move {
+                    tasks.spawn(async move {
                         let e = duplex(stream, &mut client_rx, &ctx, peer).await;
                         tracing::info!("tcp client {from}: {e}");
                         let n = connected.fetch_sub(1, Ordering::Relaxed) - 1;

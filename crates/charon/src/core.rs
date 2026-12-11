@@ -27,6 +27,8 @@ pub const MEMBER_DEAD: Duration = Duration::from_secs(2);
 pub const FAILBACK_AFTER: Duration = Duration::from_secs(3);
 /// How long a frame seen on one member of a dedup group is remembered.
 pub const DEDUP_WINDOW: Duration = Duration::from_secs(1);
+/// In per-route message counts, every id the dialect doesn't know.
+pub const UNKNOWN_MSG: u32 = u32::MAX;
 
 /// A frame to write: to one far end of the port, or to all of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,18 +177,24 @@ struct Ep {
     heard: HashMap<(u8, u8), Heard>,
     /// sysid -> armed, from heartbeats of component 1.
     autopilots: HashMap<u8, (bool, Instant)>,
-    seq: HashMap<(usize, Peer, u8, u8), u8>,
+    seq: HashMap<(usize, Peer, u8, u8), (u8, Instant)>,
     stat: EndpointStat,
 }
 
 impl Ep {
     /// Where `sys` (and `comp`, unless 0) sits behind this endpoint.
     fn places(&self, sys: u8, comp: u8, now: Instant) -> Vec<(usize, Peer)> {
+        self.places_but(sys, comp, now, None)
+    }
+
+    /// The same, leaving out one far end.
+    fn places_but(&self, sys: u8, comp: u8, now: Instant, not: Option<(usize, Peer)>) -> Vec<(usize, Peer)> {
         let mut out: Vec<(usize, Peer)> = self
             .heard
             .iter()
             .filter(|((s, c), h)| *s == sys && (comp == 0 || *c == comp) && fresh(h.at, now, LEARN_TTL))
             .map(|(_, h)| (h.port, h.peer))
+            .filter(|place| Some(*place) != not)
             .collect();
         out.sort_unstable();
         out.dedup();
@@ -195,12 +203,13 @@ impl Ep {
 
     /// Whether the vehicle a frame is for is known to be disarmed. Anything unknown counts as armed.
     fn disarmed(&self, target_sys: u8, now: Instant) -> bool {
-        let mut known = self.autopilots.iter().filter(|(_, (_, at))| fresh(*at, now, ARMED_TTL));
+        let disarmed = |(armed, at): &(bool, Instant)| !armed && fresh(*at, now, ARMED_TTL);
         if target_sys != 0 {
-            known.any(|(sys, (armed, _))| *sys == target_sys && !armed)
+            self.autopilots.get(&target_sys).is_some_and(disarmed)
         } else {
-            let all: Vec<bool> = known.map(|(_, (armed, _))| *armed).collect();
-            !all.is_empty() && all.iter().all(|armed| !armed)
+            // every autopilot that still counts as being here must say so itself: one gone quiet is unknown
+            let mut here = self.autopilots.values().filter(|(_, at)| fresh(*at, now, LEARN_TTL)).peekable();
+            here.peek().is_some() && here.all(disarmed)
         }
     }
 }
@@ -221,6 +230,16 @@ struct Leg {
     gate: Gate,
     stat: LegStat,
     msgs: HashMap<u32, (u64, u64)>,
+}
+
+/// Sends on one member of a group: to the far ends the target was heard at, if any of them are on this member.
+fn send_on(port: usize, only: &[(usize, Peer)], send: &mut impl FnMut(usize, Option<Peer>)) {
+    let mut here = only.iter().filter(|(p, _)| *p == port).peekable();
+    if here.peek().is_none() {
+        send(port, None);
+    } else {
+        here.for_each(|(_, peer)| send(port, Some(*peer)));
+    }
 }
 
 enum Verdict {
@@ -345,6 +364,7 @@ impl Core {
     /// member is active, and the counters of everything that kept its name.
     pub fn adopt(&mut self, old: Core) {
         let port_of: HashMap<&str, usize> = self.ports.iter().enumerate().map(|(i, p)| (p.name.as_str(), i)).collect();
+        let new_addrs: Vec<crate::addr::Addr> = self.ports.iter().map(|p| p.addr.clone()).collect();
         let Core { ports: old_ports, eps: old_eps, legs: old_legs, .. } = old;
         let names: Vec<String> = old_eps.iter().map(|e| e.name.clone()).collect();
         for l in old_legs {
@@ -362,8 +382,12 @@ impl Core {
             let Some(e) = self.eps.iter_mut().find(|e| e.name == o.name) else {
                 continue;
             };
-            let remap =
-                |port: usize| port_of.get(old_ports[port].name.as_str()).copied().filter(|p| e.ports.contains(p));
+            // a link whose address changed was opened anew and numbers its far ends from the start
+            let remap = |port: usize| {
+                let old = &old_ports[port];
+                let new = port_of.get(old.name.as_str()).copied().filter(|p| e.ports.contains(p))?;
+                (new_addrs[new] == old.addr && e.enabled).then_some(new)
+            };
             e.heard = o.heard.into_iter().filter_map(|(k, h)| Some((k, Heard { port: remap(h.port)?, ..h }))).collect();
             e.autopilots = o.autopilots;
             e.stat = o.stat;
@@ -412,10 +436,11 @@ impl Core {
                 self.events.push(Event::Active { group: e.name.clone(), link });
             }
             g.seen.retain(|_, (at, _)| fresh(*at, now, DEDUP_WINDOW));
-            e.heard.retain(|_, h| fresh(h.at, now, LEARN_TTL));
         }
-        for e in self.eps.iter_mut().filter(|e| e.group.is_none()) {
+        for e in &mut self.eps {
             e.heard.retain(|_, h| fresh(h.at, now, LEARN_TTL));
+            e.seq.retain(|_, (_, at)| fresh(*at, now, LEARN_TTL));
+            e.autopilots.retain(|_, (_, at)| fresh(*at, now, LEARN_TTL));
         }
     }
 
@@ -462,7 +487,7 @@ impl Core {
         e.heard.insert((h.sysid, h.compid), Heard { at: now, port, peer });
         // a group is one sender arriving over several links: one counter for all of them
         let counter = if e.group.is_some() { (usize::MAX, 0) } else { (port, peer) };
-        if let Some(last) = e.seq.insert((counter.0, counter.1, h.sysid, h.compid), h.seq) {
+        if let Some((last, _)) = e.seq.insert((counter.0, counter.1, h.sysid, h.compid), (h.seq, now)) {
             let gap = h.seq.wrapping_sub(last.wrapping_add(1));
             if gap < 128 {
                 e.stat.lost += gap as u64;
@@ -482,9 +507,11 @@ impl Core {
             if !self.legs[li].enabled || !self.eps[self.legs[li].to].enabled {
                 continue;
             }
-            let verdict = self.judge(li, f, target_sys, target_comp, now);
+            let verdict = self.judge(li, f, (target_sys, target_comp), (port, peer), now);
             let leg = &mut self.legs[li];
-            let count = leg.msgs.entry(h.msgid).or_default();
+            // ids outside the dialect are counted together: anyone can make up 16 million of them
+            let counted = if f.crc == Crc::Unknown { UNKNOWN_MSG } else { h.msgid };
+            let count = leg.msgs.entry(counted).or_default();
             let only = match verdict {
                 Verdict::Pass(only) => {
                     leg.stat.passed += 1;
@@ -509,17 +536,18 @@ impl Core {
                 Some(g) if g.mode == GroupMode::Failover => {
                     // before anything was heard, the preferred link is the best guess
                     if let Some(m) = g.members.get(g.active.unwrap_or(0)) {
-                        send(m.port, None);
+                        send_on(m.port, &only, &mut send);
                     }
                 }
-                Some(g) => g.members.iter().for_each(|m| send(m.port, None)),
+                Some(g) => g.members.iter().for_each(|m| send_on(m.port, &only, &mut send)),
                 None if only.is_empty() => send(to.ports[0], None),
                 None => only.iter().for_each(|(port, peer)| send(*port, Some(*peer))),
             }
         }
     }
 
-    fn judge(&self, li: usize, f: &Frame<'_>, target_sys: u8, target_comp: u8, now: Instant) -> Verdict {
+    fn judge(&self, li: usize, f: &Frame<'_>, target: (u8, u8), sender: (usize, Peer), now: Instant) -> Verdict {
+        let (target_sys, target_comp) = target;
         let leg = &self.legs[li];
         let to = &self.eps[leg.to];
         let h = f.header;
@@ -530,9 +558,9 @@ impl Core {
         if leg.narrows && target_sys != 0 {
             // the component, if anyone has heard it; otherwise the system; a system nobody has heard goes everywhere
             // "anyone" is whoever this source can reach the same way (its other two-way routes, or the bus) and
-            // the source itself: a frame for another far end of the same endpoint isn't for an unknown system
+            // the other far ends of the source itself: a frame for one of those isn't for an unknown system
             let anywhere = |comp: u8| {
-                !self.eps[leg.from].places(target_sys, comp, now).is_empty()
+                !self.eps[leg.from].places_but(target_sys, comp, now, Some(sender)).is_empty()
                     || self.eps[leg.from]
                         .legs_out
                         .iter()
@@ -1059,6 +1087,76 @@ link = "udpout:127.0.0.1:14550"
         assert_eq!(b.send("gcs", &command_long(0, 255, 190, 2, 1, ARM)), ["v2"]);
         assert_eq!(b.leg("gcs", "v1").passed, 1);
         assert!(b.now >= b.t0);
+    }
+
+    #[test]
+    fn a_broadcast_is_held_while_any_autopilot_has_gone_quiet() {
+        let mut b = Bench::new(
+            "routes = [\"fc <-> x\"]\n[endpoints.fc]\nlink = \"udpin:0.0.0.0:1\"\n[endpoints.x]\nlink = \"udpout:127.0.0.1:2\"\n[[route]]\npath = \"x -> fc\"\ndisarmed_only = true\n",
+        );
+        b.send("fc", &heartbeat_armed(0, 2, 1, true));
+        b.wait(6_000);
+        b.send("fc", &heartbeat_armed(0, 1, 1, false));
+        let broadcast = v2(0, 255, 190, 21, &[0, 0]);
+        assert_eq!(b.send("x", &broadcast), [] as [&str; 0], "system 2 was armed when last heard");
+        assert_eq!(b.send("x", &v2(0, 255, 190, 21, &[1, 1])), ["fc"], "system 1 alone is known to be disarmed");
+        b.wait(25_000);
+        b.send("fc", &heartbeat_armed(1, 1, 1, false));
+        assert_eq!(b.send("x", &broadcast), ["fc"], "system 2 is gone for good");
+    }
+
+    #[test]
+    fn a_companion_can_reach_its_own_autopilot_before_it_is_heard() {
+        let mut b = Bench::new(HUB);
+        // the sender is system 1 itself (component 191); nobody else of system 1 has spoken
+        let cmd = v2(0, 1, 191, 76, &{
+            let mut p = [0u8; 33];
+            p[30] = 1;
+            p[31] = 1;
+            p[32] = 1;
+            p
+        });
+        assert_eq!(b.send("gcs", &cmd), ["v1", "v2"]);
+    }
+
+    #[test]
+    fn an_addressed_frame_into_a_group_goes_to_one_far_end() {
+        let mut b = Bench::new(&GROUP.replace("\"starlink\"]", "\"starlink\"]\ngroup_mode = \"dedup\""));
+        b.send_from("starlink", 4, &heartbeat(0, 1, 1, 2, 3));
+        b.send_from("starlink", 5, &heartbeat(0, 2, 1, 2, 3));
+        let to = b.send_from("gcs", 0, &command_long(0, 255, 190, 2, 1, ARM));
+        assert_eq!(to, [("radio".to_string(), None), ("starlink".to_string(), Some(5))]);
+    }
+
+    #[test]
+    fn made_up_message_ids_are_counted_together_and_old_counters_go() {
+        let mut b = Bench::new(HUB);
+        for id in 60_000..60_050 {
+            b.send_from("v1", id as Peer, &v2(0, 1, 1, id, &[1]));
+        }
+        assert_eq!(b.leg("v1", "gcs").msgs, [(UNKNOWN_MSG, 50, 0)]);
+        assert_eq!(b.core.eps[1].seq.len(), 50);
+        b.wait(31_000);
+        assert!(b.core.eps[1].seq.is_empty() && b.core.eps[1].heard.is_empty());
+    }
+
+    #[test]
+    fn a_reopened_link_forgets_its_far_ends() {
+        let mut b = Bench::new(HUB);
+        b.send_from("gcs", 1, &heartbeat(0, 255, 190, 6, 8));
+        b.send("v1", &heartbeat(0, 1, 1, 2, 3));
+        let moved = Config::parse(&HUB.replace("14550", "14560")).unwrap().config;
+        let mut next = Core::new(&moved).unwrap();
+        next.adopt(std::mem::replace(&mut b.core, Core::new(&Config::default()).unwrap()));
+        b.core = next;
+        // 255 was far end 1 of the old socket; on the new one nobody is known yet
+        let ack = v2(0, 1, 1, 77, &[0x90, 0x01, 0, 0, 0, 0, 0, 0, 255, 190]);
+        assert_eq!(b.send_from("v1", 0, &ack), [("gcs".to_string(), None)]);
+        assert_eq!(
+            b.send("gcs", &command_long(0, 255, 190, 1, 1, ARM)),
+            ["v1"],
+            "v1 did not change and is still known"
+        );
     }
 
     #[test]

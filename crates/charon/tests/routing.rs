@@ -197,3 +197,32 @@ async fn a_taken_port_does_not_stop_the_other_links() {
     assert_eq!(recv(&gcs).await, hb);
     router.stop().await;
 }
+
+#[tokio::test]
+async fn noise_does_not_make_a_far_end_and_closing_drops_tcp_clients() {
+    let router = start(
+        "routes = [\"fc <-> gcs\", \"fc <-> tcp\"]\n[endpoints.fc]\nlink = \"udpin:127.0.0.1:0\"\n[endpoints.gcs]\nlink = \"udpin:127.0.0.1:0\"\n[endpoints.tcp]\nlink = \"tcpin:127.0.0.1:0\"\n",
+    )
+    .await;
+    let (stranger, _) = socket().await;
+    let (fc, _) = socket().await;
+    stranger.send_to(b"hello, anyone there?", router.local_addr("gcs").unwrap()).await.unwrap();
+    let mut tcp = TcpStream::connect(router.local_addr("tcp").unwrap()).await.unwrap();
+    tcp.write_all(&heartbeat(0, 253, 190, 6, 8)).await.unwrap();
+    let hb = heartbeat(0, 1, 1, 2, 3);
+    fc.send_to(&hb, router.local_addr("fc").unwrap()).await.unwrap();
+    silent(&stranger).await;
+    let gcs = router.snapshot().links.into_iter().find(|l| l.name == "gcs").unwrap();
+    assert_eq!(gcs.state, Some(State::Listening { peers: 0 }));
+
+    router.stop().await;
+    let mut buf = [0u8; 64];
+    let mut end = None;
+    // whatever was already on its way, then the end of the stream
+    while end.is_none() {
+        match timeout(WAIT, tcp.read(&mut buf)).await.expect("the client was left connected") {
+            Ok(0) | Err(_) => end = Some(()),
+            Ok(_) => {}
+        }
+    }
+}

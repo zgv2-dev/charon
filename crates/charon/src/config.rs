@@ -355,7 +355,11 @@ impl Parser<'_> {
                     self.err(v.span(), format!("{key}: no message matches \"{s}\""));
                 }
             } else if let Ok(id) = name.parse::<u32>() {
-                out.push(id);
+                if id < 1 << 24 {
+                    out.push(id);
+                } else {
+                    self.err(v.span(), format!("{key}: {id} isn't a message id"));
+                }
             } else if let Some(id) = frame::msg_id(&name) {
                 out.push(id);
             } else {
@@ -517,9 +521,13 @@ impl Parser<'_> {
     fn endpoints(&mut self, config: &mut Config) {
         let mut owner: HashMap<String, String> = HashMap::new();
         for g in config.endpoints.clone() {
-            let Kind::Group { members, .. } = &g.kind else {
-                continue;
-            };
+            let Kind::Group { members, .. } = &g.kind else { continue };
+            if g.enabled
+                && !members.is_empty()
+                && members.iter().all(|m| config.endpoint(m).is_some_and(|e| !e.enabled))
+            {
+                self.err_at(g.line, format!("group {}: every member is disabled; disable the group instead", g.name));
+            }
             for (i, m) in members.iter().enumerate() {
                 if members[..i].contains(m) {
                     self.err_at(g.line, format!("group {}: {m} is listed twice", g.name));
@@ -659,7 +667,12 @@ impl Parser<'_> {
                     d.disarmed_only = Some(match v.as_bool() {
                         Some(true) => Gate::All,
                         Some(false) => Gate::Off,
-                        None => Gate::Msgs(self.msgs(v, "disarmed_only")),
+                        None => {
+                            if v.as_array().is_some_and(|a| a.is_empty()) {
+                                self.err(v.span(), "disarmed_only = [] holds nothing; write true or list messages");
+                            }
+                            Gate::Msgs(self.msgs(v, "disarmed_only"))
+                        }
                     });
                     "disarmed_only"
                 }
@@ -1080,6 +1093,22 @@ link = "udpout:127.0.0.1:14550"
         assert_eq!(c.legs[1].disarmed_only, Gate::Msgs(vec![23]));
         let c = Config::parse(&format!("{AC}[[route]]\npath = \"C -> A\"\ndisarmed_only = true\n")).unwrap().config;
         assert!(c.legs[1].disarmed_only.holds(76) && !c.legs[1].disarmed_only.holds(0));
+    }
+
+    #[test]
+    fn refuses_what_would_quietly_do_nothing() {
+        one_error(
+            &format!("{AC}[[route]]\npath = \"C -> A\"\ndisarmed_only = []\n"),
+            "disarmed_only = [] holds nothing",
+        );
+        one_error(
+            &format!("{AC}[[route]]\npath = \"C -> A\"\nblock_msgs = [\"99999999\"]\n"),
+            "99999999 isn't a message id",
+        );
+        let off = GROUP
+            .replace("link = \"serial:COM5:57600\"", "link = \"serial:COM5:57600\"\nenabled = false")
+            .replace("link = \"udpin:0.0.0.0:14551\"", "link = \"udpin:0.0.0.0:14551\"\nenabled = false");
+        one_error(&off, "group vehicle1: every member is disabled");
     }
 
     #[test]

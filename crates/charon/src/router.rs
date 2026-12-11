@@ -84,13 +84,16 @@ struct Inner {
     state: Mutex<State>,
     config: Mutex<Config>,
     events: broadcast::Sender<Event>,
+    /// One config change at a time.
+    applying: tokio::sync::Mutex<()>,
 }
 
 impl Inner {
     /// On the receive path of every link: route, then queue what comes out. Nothing here waits.
-    fn received(&self, port: usize, peer: Peer, data: &[u8]) {
+    fn received(&self, port: &AtomicUsize, peer: Peer, data: &[u8]) {
         let mut s = self.state.lock().unwrap();
-        let out = s.core.ingest(port, peer, data, Instant::now());
+        // read under the lock: a config change renumbers links while holding it
+        let out = s.core.ingest(port.load(Ordering::Relaxed), peer, data, Instant::now());
         for o in out {
             if let Some(Some(open)) = s.links.get(o.port) {
                 open.link.send(o.data, o.peer);
@@ -136,6 +139,7 @@ impl Router {
             state: Mutex::new(State { core, links: Vec::new() }),
             config: Mutex::new(Config::default()),
             events,
+            applying: tokio::sync::Mutex::new(()),
         });
         let router = Router { ticker: tokio::spawn(ticker(Arc::downgrade(&inner))), inner };
         router.apply(config).await?;
@@ -146,13 +150,15 @@ impl Router {
     /// learned (where systems are, who is armed) is kept. If a link can't be opened at all, the error is returned
     /// and nothing is routed until a config that opens is applied.
     pub async fn apply(&self, config: Config) -> io::Result<()> {
+        let _one_at_a_time = self.inner.applying.lock().await;
         let mut core = Core::new(&config).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         // take the old links out; from here until the swap their frames go nowhere
         let mut old: Vec<Open> = {
             let mut s = self.inner.state.lock().unwrap();
-            s.links.drain(..).flatten().collect()
+            let old: Vec<Open> = s.links.drain(..).flatten().collect();
+            old.iter().for_each(|o| o.port.store(DETACHED, Ordering::Relaxed));
+            old
         };
-        old.iter().for_each(|o| o.port.store(DETACHED, Ordering::Relaxed));
         let mut links: Vec<Option<Open>> = Vec::new();
         let mut failed = None;
         let wanted: Vec<(usize, String, Addr)> =
@@ -178,7 +184,7 @@ impl Router {
             let (weak, at) = (Arc::downgrade(&self.inner), port.clone());
             let on_rx: link::OnReceive = Arc::new(move |data, peer| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.received(at.load(Ordering::Relaxed), peer, data);
+                    inner.received(&at, peer, data);
                 }
             });
             match Link::open_waiting(addr.clone(), on_rx).await {
@@ -224,13 +230,15 @@ impl Router {
             .core
             .ports()
             .iter()
-            .zip(&s.links)
-            .map(|(port, open)| {
-                let counters = open.as_ref().map(|o| o.link.counters()).unwrap_or_default();
+            .enumerate()
+            .map(|(i, port)| {
+                // while a config is being applied the links are out of the table
+                let open = s.links.get(i).and_then(|o| o.as_ref());
+                let counters = open.map(|o| o.link.counters()).unwrap_or_default();
                 LinkStat {
                     name: port.name.clone(),
                     addr: port.addr.clone(),
-                    state: open.as_ref().map(|o| o.link.state()),
+                    state: open.map(|o| o.link.state()),
                     dropped: counters.dropped,
                     skipped: counters.skipped,
                 }
