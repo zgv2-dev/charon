@@ -2,7 +2,7 @@
 
 A MAVLink router. Any number of named endpoints (UDP, TCP, serial), joined by routes you write down: `A -> C` carries frames one way, `A <-> C` both ways. Filters go on an endpoint or on a single route. Frames are passed on byte for byte; Charon sends no MAVLink of its own. Windows, macOS and Linux.
 
-This is version 0.3, a rewrite. The 0.2 library (one source, several outputs) is at the tag `v0.2`.
+This is version 0.3, a rewrite. The 0.2 library (one source, several outputs) is the commit `fbd8300`.
 
 ## Config
 
