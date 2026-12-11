@@ -17,7 +17,14 @@ pub const TITLE_H: f32 = 44.0;
 const LIST_W: f32 = 216.0;
 const PANEL_W: f32 = 320.0;
 const CARD: (f32, f32) = (212.0, 84.0);
-const LIME: u32 = 0xbef23c;
+/// The accents offered in Settings. The first, the kit's neutral, is the default.
+pub const ACCENTS: [(&str, Option<u32>); 5] = [
+    ("Neutral", None),
+    ("Lime", Some(0xbef23c)),
+    ("Blue", Some(0x6aa8ff)),
+    ("Violet", Some(0xb79bff)),
+    ("Orange", Some(0xff9b5e)),
+];
 
 /// A form open in the side panel.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +46,8 @@ pub struct Gui {
     pub fonts: Fonts,
     pub mem: Memory,
     pub theme: Theme,
+    /// Which of [`ACCENTS`] is in use (kept with the layout, not in the routing config).
+    pub accent: usize,
     pub view: View,
     /// Where each card is (kept in layout.toml, apart from the routing config).
     pub at: HashMap<String, Pt>,
@@ -94,7 +103,8 @@ impl Gui {
             app,
             fonts: Fonts::new(),
             mem: Memory::default(),
-            theme: Theme::default().with_accent(Color::hex(LIME)),
+            theme: Theme::default(),
+            accent: 0,
             view: View::default(),
             at: HashMap::new(),
             sel: None,
@@ -104,6 +114,14 @@ impl Gui {
             back: false,
             drafts: HashMap::new(),
         }
+    }
+
+    pub fn set_accent(&mut self, i: usize) {
+        self.accent = i;
+        self.theme = match ACCENTS[i].1 {
+            Some(h) => Theme::default().with_accent(Color::hex(h)),
+            None => Theme::default(),
+        };
     }
 
     fn node(&self, name: &str) -> u64 {
@@ -792,6 +810,22 @@ impl Gui {
         self.field(ui, half, &mut y, "tlog.files", "Keep at most, files", &tlog.max_files.to_string(), "");
         let other = Rect::new(half.right() + 12.0, y2, half.w, 0.0);
         self.field(ui, other, &mut y2, "tlog.mb", "Keep at most, MB", &tlog.max_total_mb.to_string(), "");
+        Self::section(ui, p, &mut y, "Accent colour");
+        let mut x = p.x;
+        let mut pick = None;
+        for (i, (name, col)) in ACCENTS.iter().enumerate() {
+            let col = col.map_or(Theme::default().accent, Color::hex);
+            let (fg, bg) = if self.accent == i { (th.on_accent, col) } else { (col, col.alpha(0.14)) };
+            let cw = ui.fonts.width(&th.chip(), name) + 22.0;
+            if ui.chip_button(Rect::new(x, y, cw, 26.0), name, fg, bg) {
+                pick = Some(i);
+            }
+            x += cw + 8.0;
+        }
+        if let Some(i) = pick {
+            self.set_accent(i);
+        }
+        y += 36.0;
         Self::section(ui, p, &mut y, "Config file");
         let path = self.app.status.as_ref().map_or(String::new(), |s| s.config_path.display().to_string());
         ui.text(Rect::new(p.x, y, p.w - 170.0, 30.0), &path, th.value().color(th.text), Align::Left);

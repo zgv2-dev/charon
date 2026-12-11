@@ -168,5 +168,11 @@ fn main() {
     // 9. settings
     let mut g = station();
     g.settings = true;
-    stage.shot(dir, "9-settings", &mut g, rest);
+    stage.shot(dir, "9-settings", &mut g, rest.clone());
+
+    // 10. the same station with the lime accent picked in Settings
+    let mut g = station();
+    g.set_accent(1);
+    g.sel = Some(Sel::Card(node(&g, "fc")));
+    stage.shot(dir, "10-station-lime-accent", &mut g, rest);
 }
