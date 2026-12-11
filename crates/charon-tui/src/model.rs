@@ -1,0 +1,583 @@
+//! What the screen shows and what each key does. Nothing here draws or talks to the service: keys turn into
+//! requests, and responses and fresh status turn into state.
+
+use std::{collections::HashMap, time::Instant};
+
+use charon::{
+    Config,
+    config::{Gate, LegCfg},
+    core::{EndpointStat, LegStat, PassStat},
+    frame,
+};
+use charon_service::{Edit, Request, Response, Status, proto::Found};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Endpoints,
+    Routes,
+    Discovered,
+}
+
+/// A line of the endpoint list: something routes can name, or a program routes pass through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Item {
+    Endpoint(usize),
+    Program(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Then {
+    /// "name address"
+    AddEndpoint,
+    /// A name for the discovered link.
+    AddFound(String),
+    SetLink(String),
+    Detail {
+        path: String,
+        key: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Modal {
+    Prompt {
+        title: String,
+        hint: String,
+        text: String,
+        then: Then,
+    },
+    /// The service refused because a vehicle is armed (or the step removes something): `request` goes ahead.
+    Confirm {
+        text: String,
+        /// What `y` does, in a word or two.
+        yes: String,
+        request: Request,
+    },
+    /// One leg's settings, with the selected row.
+    Route {
+        from: String,
+        to: String,
+        row: usize,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Nothing,
+    Quit,
+    Send(Vec<Request>),
+}
+
+/// The keys of a `[[route]]` entry, in the order the editor lists them.
+pub const DETAIL_KEYS: [&str; 10] = [
+    "enabled",
+    "allow_msgs",
+    "block_msgs",
+    "allow_src_sys",
+    "block_src_sys",
+    "allow_src_comp",
+    "block_src_comp",
+    "allow_target_sys",
+    "disarmed_only",
+    "via",
+];
+
+/// Frames in and out so far, by endpoint name.
+type Counts = HashMap<String, (u64, u64)>;
+
+pub struct App {
+    pub status: Option<Status>,
+    /// The running config, for what the counters don't say: addresses, filters, groups.
+    pub config: Option<Config>,
+    pub text: String,
+    pub found: Vec<Found>,
+    pub notes: Vec<String>,
+    /// Frames per second in and out, by endpoint name.
+    pub rates: HashMap<String, (f64, f64)>,
+    last: Option<(Instant, Counts)>,
+    pub focus: Focus,
+    pub item: usize,
+    /// Row (from) and column (to) in the matrix.
+    pub cell: (usize, usize),
+    pub found_at: usize,
+    pub modal: Option<Modal>,
+    /// The last thing the service said about a change, and whether it was a refusal.
+    pub message: Option<(String, bool)>,
+    /// Why there is no service to talk to.
+    pub offline: Option<String>,
+}
+
+impl Default for App {
+    fn default() -> App {
+        App {
+            status: None,
+            config: None,
+            text: String::new(),
+            found: Vec::new(),
+            notes: Vec::new(),
+            rates: HashMap::new(),
+            last: None,
+            focus: Focus::Endpoints,
+            item: 0,
+            cell: (0, 1),
+            found_at: 0,
+            modal: None,
+            message: None,
+            offline: None,
+        }
+    }
+}
+
+impl App {
+    pub fn endpoints(&self) -> &[EndpointStat] {
+        self.status.as_ref().map_or(&[], |s| &s.snapshot.endpoints)
+    }
+
+    pub fn programs(&self) -> &[PassStat] {
+        self.status.as_ref().map_or(&[], |s| &s.snapshot.passes)
+    }
+
+    pub fn items(&self) -> Vec<Item> {
+        let (e, p) = (self.endpoints().len(), self.programs().len());
+        (0..e).map(Item::Endpoint).chain((0..p).map(Item::Program)).collect()
+    }
+
+    pub fn item_name(&self, item: Item) -> &str {
+        match item {
+            Item::Endpoint(i) => &self.endpoints()[i].name,
+            Item::Program(i) => &self.programs()[i].name,
+        }
+    }
+
+    pub fn leg(&self, from: &str, to: &str) -> Option<&LegStat> {
+        self.status.as_ref()?.snapshot.legs.iter().find(|l| l.from == from && l.to == to)
+    }
+
+    pub fn leg_cfg(&self, from: &str, to: &str) -> Option<&LegCfg> {
+        self.config.as_ref()?.legs.iter().find(|l| l.from == from && l.to == to)
+    }
+
+    /// The matrix cell under the cursor as (from, to); `None` on the diagonal or with fewer than two endpoints.
+    pub fn selected_leg(&self) -> Option<(&str, &str)> {
+        let e = self.endpoints();
+        let (from, to) = (e.get(self.cell.0)?, e.get(self.cell.1)?);
+        (self.cell.0 != self.cell.1).then_some((from.name.as_str(), to.name.as_str()))
+    }
+
+    pub fn armed(&self, endpoint: &EndpointStat) -> bool {
+        endpoint.systems.iter().any(|s| s.armed == Some(true))
+    }
+
+    /// Fresh state from the service.
+    pub fn update(&mut self, status: Status, text: String, found: Vec<Found>, notes: Vec<String>, now: Instant) {
+        let counts: HashMap<String, (u64, u64)> =
+            status.snapshot.endpoints.iter().map(|e| (e.name.clone(), (e.frames_in, e.frames_out))).collect();
+        if let Some((at, before)) = &self.last {
+            let secs = now.saturating_duration_since(*at).as_secs_f64();
+            if secs >= 0.2 {
+                self.rates = counts
+                    .iter()
+                    .filter_map(|(name, (i, o))| {
+                        let (bi, bo) = before.get(name)?;
+                        Some((name.clone(), (i.saturating_sub(*bi) as f64 / secs, o.saturating_sub(*bo) as f64 / secs)))
+                    })
+                    .collect();
+                self.last = Some((now, counts));
+            }
+        } else {
+            self.last = Some((now, counts));
+        }
+        if text != self.text || self.config.is_none() {
+            self.config = Config::parse(&text).ok().map(|l| l.config);
+            self.text = text;
+        }
+        self.status = Some(status);
+        self.found = found;
+        self.notes = notes;
+        self.offline = None;
+        self.clamp();
+    }
+
+    fn clamp(&mut self) {
+        let (items, n) = (self.items().len(), self.endpoints().len());
+        self.item = self.item.min(items.saturating_sub(1));
+        self.cell = (self.cell.0.min(n.saturating_sub(1)), self.cell.1.min(n.saturating_sub(1)));
+        self.found_at = self.found_at.min(self.found.len().saturating_sub(1));
+    }
+
+    /// What the service answered to a request this screen sent.
+    pub fn on_response(&mut self, request: &Request, response: Response) {
+        match response {
+            Response::Armed { endpoints } => {
+                let forced = match request.clone() {
+                    Request::Edit { edit, .. } => Request::Edit { edit, force: true },
+                    Request::ConfigSet { text, .. } => Request::ConfigSet { text, force: true },
+                    other => other,
+                };
+                let what = match &forced {
+                    Request::Edit { edit, .. } => match edit {
+                        Edit::EndpointAdd { name, .. } => format!("Add {name}"),
+                        Edit::EndpointRemove { name } => format!("Remove {name}"),
+                        Edit::EndpointSet { name, key, .. } => format!("Change {key} of {name}"),
+                        Edit::RouteAdd { path } => format!("Add route {path}"),
+                        Edit::RouteRemove { path } => format!("Remove route {path}"),
+                        Edit::DetailSet { path, key, .. } => format!("Change {key} of {path}"),
+                    },
+                    _ => "Change the config".to_string(),
+                };
+                let text = format!("{what}? A vehicle on {} is armed and this reaches it.", endpoints.join(", "));
+                self.modal = Some(Modal::Confirm { text, yes: "do it while armed".into(), request: forced });
+            }
+            Response::Issues { errors, .. } if !errors.is_empty() => {
+                self.message = Some((errors.iter().map(|e| e.text.clone()).collect::<Vec<_>>().join("; "), true));
+            }
+            Response::Error { text } => self.message = Some((text, true)),
+            Response::Issues { .. } => self.message = None,
+            _ => {}
+        }
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) -> Outcome {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Outcome::Quit;
+        }
+        match self.modal.take() {
+            Some(modal) => self.modal_key(modal, key),
+            None => self.screen_key(key),
+        }
+    }
+
+    fn modal_key(&mut self, modal: Modal, key: KeyEvent) -> Outcome {
+        match (modal, key.code) {
+            (_, KeyCode::Esc) => Outcome::Nothing,
+            // only y: Enter is too easy to hit twice
+            (Modal::Confirm { request, .. }, KeyCode::Char('y')) => Outcome::Send(vec![request]),
+            (Modal::Confirm { .. }, KeyCode::Char('n')) => Outcome::Nothing,
+            (Modal::Prompt { text, then, .. }, KeyCode::Enter) => self.prompted(text.trim(), then),
+            (Modal::Prompt { title, hint, mut text, then }, code) => {
+                match code {
+                    KeyCode::Char(c) => text.push(c),
+                    KeyCode::Backspace => drop(text.pop()),
+                    _ => {}
+                }
+                self.modal = Some(Modal::Prompt { title, hint, text, then });
+                Outcome::Nothing
+            }
+            (Modal::Route { from, to, row }, code) => {
+                let mut row = row;
+                let mut out = Outcome::Nothing;
+                match code {
+                    KeyCode::Up => row = row.saturating_sub(1),
+                    KeyCode::Down => row = (row + 1).min(DETAIL_KEYS.len() - 1),
+                    KeyCode::Char(' ') | KeyCode::Enter if DETAIL_KEYS[row] == "enabled" => {
+                        let on = self.leg(&from, &to).is_none_or(|l| l.enabled);
+                        out = self.detail(&from, &to, "enabled", on.then(|| "false".to_string()));
+                    }
+                    KeyCode::Enter => {
+                        let key = DETAIL_KEYS[row];
+                        let path = self.detail_path(&from, &to, key);
+                        let text = self.detail_value(&from, &to, key).unwrap_or_default();
+                        let hint = match key {
+                            "via" => "program names in the order crossed; empty to remove".to_string(),
+                            "disarmed_only" => "true, or message names; empty to remove".to_string(),
+                            k if k.ends_with("msgs") => "names, ids or globs like PARAM_*; empty to remove".to_string(),
+                            _ => "numbers; empty to remove".to_string(),
+                        };
+                        self.modal = Some(Modal::Prompt {
+                            title: format!("{path}  {key}"),
+                            hint,
+                            text,
+                            then: Then::Detail { path, key },
+                        });
+                        return Outcome::Nothing;
+                    }
+                    KeyCode::Delete | KeyCode::Backspace => out = self.detail(&from, &to, DETAIL_KEYS[row], None),
+                    _ => {}
+                }
+                self.modal = Some(Modal::Route { from, to, row });
+                out
+            }
+            (modal, _) => {
+                self.modal = Some(modal);
+                Outcome::Nothing
+            }
+        }
+    }
+
+    fn prompted(&mut self, text: &str, then: Then) -> Outcome {
+        let edit = match then {
+            Then::AddEndpoint => match text.split_once(char::is_whitespace) {
+                Some((name, link)) => Edit::EndpointAdd { name: name.to_string(), link: link.trim().to_string() },
+                None => {
+                    self.message = Some(("a name, a space, then an address like udpin:0.0.0.0:14551".into(), true));
+                    return Outcome::Nothing;
+                }
+            },
+            Then::AddFound(_) if text.is_empty() => return Outcome::Nothing,
+            Then::AddFound(link) => Edit::EndpointAdd { name: text.to_string(), link },
+            Then::SetLink(name) => Edit::EndpointSet { name, key: "link".into(), value: Some(text.to_string()) },
+            Then::Detail { path, key } => {
+                // a bare list of words is what people type: ATTITUDE, PARAM_* -> ["ATTITUDE", "PARAM_*"]
+                let value = match text {
+                    "" => None,
+                    t if t.starts_with('[') || t == "true" || t == "false" => Some(t.to_string()),
+                    t => {
+                        let words = t.split([',', ' ']).filter(|w| !w.is_empty());
+                        let quoted = |w: &str| {
+                            if w.parse::<u32>().is_ok() && !key.ends_with("msgs") && key != "disarmed_only" {
+                                w.to_string()
+                            } else {
+                                format!("{w:?}")
+                            }
+                        };
+                        Some(format!("[{}]", words.map(quoted).collect::<Vec<_>>().join(", ")))
+                    }
+                };
+                Edit::DetailSet { path, key: key.to_string(), value }
+            }
+        };
+        Outcome::Send(vec![Request::Edit { edit, force: false }])
+    }
+
+    fn detail(&self, from: &str, to: &str, key: &'static str, value: Option<String>) -> Outcome {
+        let edit = Edit::DetailSet { path: self.detail_path(from, to, key), key: key.to_string(), value };
+        Outcome::Send(vec![Request::Edit { edit, force: false }])
+    }
+
+    /// The `[[route]]` path a key of this leg is written under. `via` of a two-way route lives on the route as
+    /// it is written in `routes`; everything else is per direction.
+    fn detail_path(&self, from: &str, to: &str, key: &str) -> String {
+        let two_way = self.leg_cfg(from, to).is_some_and(|l| l.two_way);
+        if key == "via" && two_way {
+            let (ab, ba) = (format!("{from} <-> {to}"), format!("{to} <-> {from}"));
+            return if self.text.contains(&format!("\"{ba}\"")) { ba } else { ab };
+        }
+        format!("{from} -> {to}")
+    }
+
+    /// A leg's setting as it would be typed, or `None` when it isn't set.
+    pub fn detail_value(&self, from: &str, to: &str, key: &str) -> Option<String> {
+        let leg = self.leg_cfg(from, to)?;
+        let msgs = |ids: &[u32]| {
+            ids.iter()
+                .map(|id| frame::msg_name(*id).map_or(id.to_string(), str::to_string))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let nums = |n: &[u8]| n.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
+        let f = &leg.filter;
+        match key {
+            "enabled" => (!leg.enabled).then(|| "false".to_string()),
+            "allow_msgs" => f.allow_msgs.as_deref().map(msgs),
+            "block_msgs" => (!f.block_msgs.is_empty()).then(|| msgs(&f.block_msgs)),
+            "allow_src_sys" => f.allow_src_sys.as_deref().map(nums),
+            "block_src_sys" => (!f.block_src_sys.is_empty()).then(|| nums(&f.block_src_sys)),
+            "allow_src_comp" => f.allow_src_comp.as_deref().map(nums),
+            "block_src_comp" => (!f.block_src_comp.is_empty()).then(|| nums(&f.block_src_comp)),
+            "allow_target_sys" => f.allow_target_sys.as_deref().map(nums),
+            "disarmed_only" => match &leg.disarmed_only {
+                Gate::Off => None,
+                Gate::All => Some("true".to_string()),
+                Gate::Msgs(ids) => Some(msgs(ids)),
+            },
+            "via" => {
+                let mut via = leg.via.clone();
+                if leg.via_back {
+                    via.reverse(); // shown the way the route writes it
+                }
+                (!via.is_empty()).then(|| via.join(", "))
+            }
+            _ => None,
+        }
+    }
+
+    fn screen_key(&mut self, key: KeyEvent) -> Outcome {
+        let edit = |edit: Edit| Outcome::Send(vec![Request::Edit { edit, force: false }]);
+        match (self.focus, key.code) {
+            (_, KeyCode::Char('q')) => return Outcome::Quit,
+            (_, KeyCode::Tab) => {
+                self.focus = match self.focus {
+                    Focus::Endpoints => Focus::Routes,
+                    Focus::Routes => Focus::Discovered,
+                    Focus::Discovered => Focus::Endpoints,
+                }
+            }
+            (_, KeyCode::BackTab) => {
+                self.focus = match self.focus {
+                    Focus::Endpoints => Focus::Discovered,
+                    Focus::Routes => Focus::Endpoints,
+                    Focus::Discovered => Focus::Routes,
+                }
+            }
+            (Focus::Endpoints, KeyCode::Up) => self.item = self.item.saturating_sub(1),
+            (Focus::Endpoints, KeyCode::Down) => self.item += 1,
+            (Focus::Endpoints, KeyCode::Char('a')) => {
+                self.modal = Some(Modal::Prompt {
+                    title: "Add endpoint".into(),
+                    hint: "name address, e.g. gcs udpout:127.0.0.1:14550".into(),
+                    text: String::new(),
+                    then: Then::AddEndpoint,
+                });
+            }
+            (Focus::Endpoints, code) => {
+                let Some(&item) = self.items().get(self.item) else { return Outcome::Nothing };
+                let name = self.item_name(item).to_string();
+                let cfg = self.config.as_ref().and_then(|c| c.endpoint(&name));
+                match code {
+                    KeyCode::Char('e') => {
+                        let on = cfg.is_none_or(|c| c.enabled);
+                        return edit(Edit::EndpointSet {
+                            name,
+                            key: "enabled".into(),
+                            value: on.then(|| "false".into()),
+                        });
+                    }
+                    KeyCode::Char('t') if matches!(item, Item::Endpoint(_)) => {
+                        let on = cfg.is_some_and(|c| c.tlog);
+                        return edit(Edit::EndpointSet {
+                            name,
+                            key: "tlog".into(),
+                            value: (!on).then(|| "true".into()),
+                        });
+                    }
+                    KeyCode::Char('d') | KeyCode::Delete => {
+                        let request = Request::Edit { edit: Edit::EndpointRemove { name: name.clone() }, force: false };
+                        self.modal = Some(Modal::Confirm {
+                            text: format!("Remove {name} and its routes?"),
+                            yes: "remove".into(),
+                            request,
+                        });
+                    }
+                    KeyCode::Enter => {
+                        if let Some(charon::config::Kind::Link(addr)) = cfg.map(|c| &c.kind) {
+                            self.modal = Some(Modal::Prompt {
+                                title: format!("{name}  link"),
+                                hint: "udpin:  udpout:  tcp:  tcpin:  serial:".into(),
+                                text: addr.to_string(),
+                                then: Then::SetLink(name),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (Focus::Routes, KeyCode::Up) => self.cell.0 = self.cell.0.saturating_sub(1),
+            (Focus::Routes, KeyCode::Down) => self.cell.0 += 1,
+            (Focus::Routes, KeyCode::Left) => self.cell.1 = self.cell.1.saturating_sub(1),
+            (Focus::Routes, KeyCode::Right) => self.cell.1 += 1,
+            (Focus::Routes, code) => {
+                let Some((from, to)) = self.selected_leg().map(|(f, t)| (f.to_string(), t.to_string())) else {
+                    return Outcome::Nothing;
+                };
+                let leg = self.leg(&from, &to);
+                match code {
+                    KeyCode::Char(' ') if leg.is_some_and(|l| l.auto) => {
+                        self.message =
+                            Some((format!("{from} and {to} are both auto: they route between themselves"), true));
+                    }
+                    KeyCode::Char(' ') if leg.is_some() => {
+                        return edit(Edit::RouteRemove { path: format!("{from} -> {to}") });
+                    }
+                    KeyCode::Char(' ') => return edit(Edit::RouteAdd { path: format!("{from} -> {to}") }),
+                    KeyCode::Char('b') if leg.is_none() && self.leg(&to, &from).is_none() => {
+                        return edit(Edit::RouteAdd { path: format!("{from} <-> {to}") });
+                    }
+                    KeyCode::Enter if leg.is_some_and(|l| !l.auto) => {
+                        self.modal = Some(Modal::Route { from, to, row: 0 })
+                    }
+                    _ => {}
+                }
+            }
+            (Focus::Discovered, KeyCode::Up) => self.found_at = self.found_at.saturating_sub(1),
+            (Focus::Discovered, KeyCode::Down) => self.found_at += 1,
+            (Focus::Discovered, KeyCode::Char('s')) => {
+                let on = self.status.as_ref().is_some_and(|s| s.discovering);
+                return Outcome::Send(vec![if on { Request::DiscoverStop } else { Request::DiscoverStart }]);
+            }
+            (Focus::Discovered, KeyCode::Char('c')) => return Outcome::Send(vec![Request::DiscoverClear]),
+            (Focus::Discovered, KeyCode::Char('a') | KeyCode::Enter) => {
+                if let Some(f) = self.found.get(self.found_at) {
+                    self.modal = Some(Modal::Prompt {
+                        title: format!("Add {}", f.link),
+                        hint: "a name for the endpoint".into(),
+                        text: String::new(),
+                        then: Then::AddFound(f.link.clone()),
+                    });
+                }
+            }
+            _ => {}
+        }
+        self.clamp();
+        Outcome::Nothing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sample;
+
+    fn press(app: &mut App, code: KeyCode) -> Outcome {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn edit(outcome: Outcome) -> Edit {
+        match outcome {
+            Outcome::Send(mut r) => match r.remove(0) {
+                Request::Edit { edit, force: false } => edit,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn space_adds_and_removes_one_direction() {
+        let mut app = sample::app();
+        app.focus = Focus::Routes;
+        app.cell = (1, 0);
+        assert_eq!(edit(press(&mut app, KeyCode::Char(' '))), Edit::RouteRemove { path: "gcs -> fc".into() });
+        app.cell = (3, 0);
+        assert_eq!(edit(press(&mut app, KeyCode::Char(' '))), Edit::RouteAdd { path: "logger -> fc".into() });
+        app.cell = (1, 2);
+        assert_eq!(edit(press(&mut app, KeyCode::Char('b'))), Edit::RouteAdd { path: "gcs <-> planner".into() });
+        app.cell = (2, 2);
+        assert_eq!(press(&mut app, KeyCode::Char(' ')), Outcome::Nothing, "the diagonal is no route");
+    }
+
+    #[test]
+    fn an_armed_refusal_asks_and_only_y_goes_ahead() {
+        let mut app = sample::app();
+        let request = Request::Edit { edit: Edit::RouteRemove { path: "gcs -> fc".into() }, force: false };
+        app.on_response(&request, Response::Armed { endpoints: vec!["fc".into()] });
+        assert_eq!(press(&mut app, KeyCode::Enter), Outcome::Nothing);
+        assert!(app.modal.is_some(), "Enter doesn't answer it");
+        let forced = Request::Edit { edit: Edit::RouteRemove { path: "gcs -> fc".into() }, force: true };
+        assert_eq!(press(&mut app, KeyCode::Char('y')), Outcome::Send(vec![forced]));
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn route_settings_are_typed_as_plain_words() {
+        let mut app = sample::app();
+        app.focus = Focus::Routes;
+        app.cell = (2, 0);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        for c in "ATTITUDE, PARAM_*".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        let value = Some(r#"["ATTITUDE", "PARAM_*"]"#.to_string());
+        assert_eq!(
+            edit(press(&mut app, KeyCode::Enter)),
+            Edit::DetailSet { path: "planner -> fc".into(), key: "block_msgs".into(), value }
+        );
+        // via of a two-way route is written on the route as routes has it
+        assert_eq!(app.detail_path("gcs", "fc", "via"), "fc <-> gcs");
+        assert_eq!(app.detail_value("gcs", "fc", "via").as_deref(), Some("guard"));
+        assert_eq!(app.detail_value("planner", "fc", "disarmed_only").as_deref(), Some("PARAM_SET, MISSION_ITEM_INT"));
+    }
+}

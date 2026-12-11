@@ -1,0 +1,14 @@
+[package]
+name = "charon-tui"
+description = "Charon in a terminal: endpoints, the route matrix, traffic and discovery on one screen. A client of the service."
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+charon = { path = "../charon" }
+charon-service = { path = "../charon-service" }
+crossterm = "0.29.0"
+ratatui = "0.30.2"
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }

@@ -16,6 +16,7 @@ charon, a MAVLink router
 
   charon run                     run the service: it owns charon.toml in Charon's folder and answers ctl
   charon ctl COMMAND             talk to the running service (charon ctl help lists the commands)
+  charon tui                     the running service on one terminal screen
 
   charon check FILE              read a config and report every problem with its line
   charon run FILE [--stats [N]]  no service: route this file in the foreground until Ctrl+C
@@ -34,6 +35,16 @@ fn main() -> ExitCode {
         Some("run") if args.len() == 1 => service(),
         Some("run") => run(&args[1..]),
         Some("ctl") => ctl::main(&args[1..]),
+        Some("tui") => {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+            match runtime.block_on(charon_tui::run(&charon::platform::data_dir())) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("--version" | "-V") => {
             println!("charon {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

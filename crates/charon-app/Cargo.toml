@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 charon = { path = "../charon" }
 charon-service = { path = "../charon-service" }
+charon-tui = { path = "../charon-tui" }
 serde_json = "1"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time"] }
 tracing.workspace = true
