@@ -66,6 +66,24 @@ fn main() {
     }
     shot(dir, "6-small-program-stalled", 80, 24, &app);
 
+    // a busy station: sixteen endpoints, the cursor far down and across
+    let mut app = sample::app();
+    if let Some(s) = &mut app.status {
+        for n in 1..=11 {
+            let mut e = s.snapshot.endpoints[3].clone();
+            e.name = format!("viewer{n}");
+            s.snapshot.endpoints.push(e);
+            let mut leg = s.snapshot.legs[4].clone();
+            leg.to = format!("viewer{n}");
+            s.snapshot.legs.push(leg);
+        }
+    }
+    app.focus = Focus::Routes;
+    shot(dir, "8-many-start", 120, 34, &app);
+    app.cell = (12, 13);
+    shot(dir, "9-many-scrolled", 120, 34, &app);
+    shot(dir, "10-many-small", 80, 24, &app);
+
     let mut app = App::default();
     app.offline = Some("No Charon service is running for /home/pilot/.config/charon.".into());
     shot(dir, "7-no-service", 80, 24, &app);

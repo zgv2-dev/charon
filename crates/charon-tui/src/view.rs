@@ -42,6 +42,17 @@ pub fn num(n: u64) -> String {
     out
 }
 
+/// A name cut to `width` so that names differing only at the end stay apart: `viewer10` in five is `vi…10`.
+fn short(name: &str, width: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= width || width < 4 {
+        return chars.into_iter().take(width).collect();
+    }
+    let head: String = chars[..width - 3].iter().collect();
+    let tail: String = chars[chars.len() - 2..].iter().collect();
+    format!("{head}…{tail}")
+}
+
 fn rate(per_sec: f64) -> String {
     match per_sec {
         r if r < 0.05 => String::new(),
@@ -198,7 +209,13 @@ fn draw_endpoints(buf: &mut Buffer, area: Rect, app: &App) {
     let x_rate = area.x + name_w + 1 + what_w + 1 + armed_w;
     buf.set_stringn(x_rate + rate_w.saturating_sub(5), area.y + 1, "in/s", 4, dim());
     let area = Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area };
-    let rows = area.height.saturating_sub(1) as usize;
+    let mut rows = area.height.saturating_sub(1) as usize;
+    if rows < items.len() {
+        rows = rows.saturating_sub(1).max(1);
+        let first = app.item.saturating_sub(rows.saturating_sub(1));
+        let text = format!("{}-{} of {}", first + 1, first + rows, items.len());
+        buf.set_stringn(area.x, area.bottom().saturating_sub(1), &text, area.width as usize, dim());
+    }
     let first = app.item.saturating_sub(rows.saturating_sub(1));
     for (row, item) in items.iter().enumerate().skip(first).take(rows) {
         let y = area.y + 1 + (row - first) as u16;
@@ -269,16 +286,28 @@ fn draw_routes(buf: &mut Buffer, area: Rect, app: &App) {
     }
     let longest = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
     let head_w = longest.clamp(4, 12) as u16 + 1;
-    let fit = (area.width.saturating_sub(head_w) / names.len() as u16).max(3);
+    // columns narrow down to five letters of a name; past that the matrix scrolls with the cursor
+    let fit = (area.width.saturating_sub(head_w) / names.len() as u16).max(6);
     let cell_w = fit.min(longest.clamp(3, 8) as u16 + 2);
-    let cols = ((area.width.saturating_sub(head_w)) / cell_w) as usize;
-    let rows = area.height.saturating_sub(2) as usize;
+    let cols = (((area.width.saturating_sub(head_w)) / cell_w) as usize).max(1);
+    let mut rows = area.height.saturating_sub(2) as usize;
+    if rows < names.len() || cols < names.len() {
+        // one line to say which part is on screen
+        rows = rows.saturating_sub(1).max(1);
+        let first = |at: usize, shown: usize| at.saturating_sub(shown.saturating_sub(1));
+        let part = |what: &str, at: usize, shown: usize| match shown < names.len() {
+            true => format!("{what} {}-{} of {}   ", first(at, shown) + 1, first(at, shown) + shown, names.len()),
+            false => String::new(),
+        };
+        let text = format!("{}{}", part("rows", app.cell.0, rows), part("columns", app.cell.1, cols));
+        buf.set_stringn(area.x, area.bottom().saturating_sub(1), &text, area.width as usize, dim());
+    }
     let (first_row, first_col) =
         (app.cell.0.saturating_sub(rows.saturating_sub(1)), app.cell.1.saturating_sub(cols.saturating_sub(1)));
     for (c, name) in names.iter().enumerate().skip(first_col).take(cols) {
         let x = area.x + head_w + (c - first_col) as u16 * cell_w;
         let style = if c == app.cell.1 && focused { Style::new() } else { dim() };
-        buf.set_stringn(x + 1, area.y + 1, name, cell_w as usize - 1, style);
+        buf.set_stringn(x + 1, area.y + 1, short(name, cell_w as usize - 1), cell_w as usize - 1, style);
     }
     for (r, from) in names.iter().enumerate().skip(first_row).take(rows) {
         let y = area.y + 2 + (r - first_row) as u16;
