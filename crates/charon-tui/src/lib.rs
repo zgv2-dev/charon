@@ -3,6 +3,7 @@
 
 pub mod model;
 pub mod sample;
+pub mod shot;
 pub mod view;
 
 use std::{
@@ -89,7 +90,8 @@ pub async fn run(dir: &Path) -> io::Result<()> {
     }
 }
 
-async fn refresh(client: &mut Client, app: &mut App) -> io::Result<()> {
+/// Reads the service's state into `app`.
+pub async fn refresh(client: &mut Client, app: &mut App) -> io::Result<()> {
     let unexpected = || io::Error::new(io::ErrorKind::InvalidData, "unexpected answer");
     let Response::Status(status) = client.request(&Request::Status).await? else { return Err(unexpected()) };
     let Response::Config { text, .. } = client.request(&Request::ConfigGet).await? else { return Err(unexpected()) };

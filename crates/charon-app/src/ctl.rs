@@ -54,6 +54,7 @@ pub fn main(args: &[String]) -> ExitCode {
             }
         },
         ["add", name, link] => edit(Edit::EndpointAdd { name: name.to_string(), link: link.to_string() }),
+        ["add", name, a, b] => edit(Edit::ProgramAdd { name: name.to_string(), a: a.to_string(), b: b.to_string() }),
         ["remove", name] => edit(Edit::EndpointRemove { name: name.to_string() }),
         ["set", name, key, value] => {
             edit(Edit::EndpointSet { name: name.to_string(), key: key.to_string(), value: some(value) })

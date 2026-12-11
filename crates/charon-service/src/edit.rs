@@ -19,6 +19,18 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String, String> {
             t.insert("link", value(link.as_str()));
             endpoints.insert(name, Item::Table(t));
         }
+        Edit::ProgramAdd { name, a, b } => {
+            let endpoints = endpoints(&mut doc)?;
+            if endpoints.contains_key(name) {
+                return Err(format!("there is already an endpoint {name}"));
+            }
+            let mut sides = toml_edit::InlineTable::new();
+            sides.insert("a", a.as_str().into());
+            sides.insert("b", b.as_str().into());
+            let mut t = Table::new();
+            t.insert("passthrough", value(sides));
+            endpoints.insert(name, Item::Table(t));
+        }
         Edit::EndpointRemove { name } => {
             if endpoints(&mut doc)?.remove(name).is_none() {
                 return Err(format!("there is no endpoint {name}"));
@@ -455,5 +467,18 @@ block_msgs = ["RC_CHANNELS_RAW"]
         assert!(out.contains("routes = [\"C -> A\"]") && out.contains("path = \"C -> A\"\nvia = [\"f\"]"), "{out}");
         let out = run(text, Edit::RouteRemove { path: "A <-> C".into() });
         assert!(!out.contains("via"), "{out}");
+    }
+
+    #[test]
+    fn adding_a_program_writes_both_sides() {
+        let out = run(
+            BASE,
+            Edit::ProgramAdd { name: "gate".into(), a: "udpout:127.0.0.1:7".into(), b: "udpin:127.0.0.1:8".into() },
+        );
+        assert!(
+            out.contains("[endpoints.gate]\npassthrough = { a = \"udpout:127.0.0.1:7\", b = \"udpin:127.0.0.1:8\" }"),
+            "{out}"
+        );
+        Config::parse(&out).unwrap();
     }
 }

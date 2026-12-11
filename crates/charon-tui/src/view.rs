@@ -227,7 +227,13 @@ fn draw_endpoints(buf: &mut Buffer, area: Rect, app: &App) {
     let snap = &status.snapshot;
     let items = app.items();
     if items.is_empty() {
-        buf.set_stringn(area.x, area.y + 1, "None yet. a adds one.", area.width as usize, dim());
+        buf.set_stringn(
+            area.x,
+            area.y + 1,
+            "No endpoints yet. a adds one: a name and an address. Page 3 lists what is being heard.",
+            area.width as usize,
+            dim(),
+        );
         return;
     }
     let name_w = items.iter().map(|i| app.item_name(*i).chars().count()).max().unwrap_or(0).clamp(4, 12) as u16;
@@ -325,7 +331,13 @@ fn draw_routes(buf: &mut Buffer, area: Rect, app: &App) {
     title(buf, area, "Routes", focused, "");
     let pairs = app.pairs();
     if pairs.is_empty() {
-        buf.set_stringn(area.x, area.y + 1, "None yet. a adds one.", area.width as usize, dim());
+        buf.set_stringn(
+            area.x,
+            area.y + 1,
+            "No routes yet. a adds one between two endpoints: fc -> gcs one way, fc <> gcs both.",
+            area.width as usize,
+            dim(),
+        );
         return;
     }
     let wide = |names: &mut dyn Iterator<Item = &str>| names.map(|n| n.chars().count()).max().unwrap_or(0).clamp(2, 12);
@@ -374,8 +386,8 @@ fn draw_routes(buf: &mut Buffer, area: Rect, app: &App) {
             (None, None) => String::new(),
         };
         let used = a_w + b_w + 11 + notes.join(", ").chars().count();
-        if used + counts.len() + 2 <= area.width as usize {
-            buf.set_stringn(area.right() - counts.len() as u16, y, &counts, counts.len(), dim());
+        if used + counts.len() + 3 <= area.width as usize {
+            buf.set_stringn(area.right() - counts.len() as u16 - 1, y, &counts, counts.len(), dim());
         }
         if row == app.route {
             highlight(buf, Rect { x: area.x, y, width: area.width, height: 1 }, focused);
@@ -385,10 +397,8 @@ fn draw_routes(buf: &mut Buffer, area: Rect, app: &App) {
 
 fn draw_endpoint_detail(buf: &mut Buffer, area: Rect, app: &App) {
     let items = app.items();
-    let Some(&item) = items.get(app.item) else {
-        title(buf, area, "Traffic", false, "");
-        return;
-    };
+    // an empty list has nothing to detail, so no heading over an empty space
+    let Some(&item) = items.get(app.item) else { return };
     let name = app.item_name(item);
     title(buf, area, name, false, "");
     let Some(status) = &app.status else { return };
@@ -498,7 +508,9 @@ fn draw_endpoint_detail(buf: &mut Buffer, area: Rect, app: &App) {
 
 fn draw_route_detail(buf: &mut Buffer, area: Rect, app: &App) {
     let Some((from, to)) = app.selected_leg() else {
-        title(buf, area, "Route", false, "");
+        if !app.pairs().is_empty() {
+            title(buf, area, "Route", false, "");
+        }
         return;
     };
     title(buf, area, &format!("{from} to {to}"), false, "");
@@ -525,11 +537,8 @@ fn draw_route_detail(buf: &mut Buffer, area: Rect, app: &App) {
         l.line(&[(&format!("{what}  "), dim()), (&num(n), Style::new())]);
     }
     if let Some(via) = app.detail_value(from, to, "via") {
-        let skipped = if leg.bypassed > 0 {
-            format!("    skipped a stalled one {} times", num(leg.bypassed))
-        } else {
-            String::new()
-        };
+        let skipped =
+            if leg.bypassed > 0 { format!("    went around it {} times", num(leg.bypassed)) } else { String::new() };
         l.line(&[
             ("through  ", dim()),
             (&via, Style::new()),
@@ -627,7 +636,7 @@ fn draw_bottom(buf: &mut Buffer, area: Rect, app: &App) {
     };
     buf.set_stringn(area.x, area.y, &text, area.width as usize, style);
     let keys = match app.focus {
-        Focus::Endpoints => "a add   Enter address   e on/off   t record   d remove",
+        Focus::Endpoints => "a add   p add program   Enter address   e on/off   t record   d remove",
         Focus::Routes => "a add  d remove  Space on/off  Left/Right direction  b add it  Enter settings",
         Focus::Discovered => "s listen on/off   a add as endpoint   c clear",
     };

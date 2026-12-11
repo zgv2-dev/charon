@@ -12,3 +12,6 @@ charon-service = { path = "../charon-service" }
 crossterm = "0.29.0"
 ratatui = "0.30.2"
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync"] }

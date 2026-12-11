@@ -900,7 +900,11 @@ impl Parser<'_> {
         for e in &config.endpoints {
             let routed = config.legs.iter().any(|l| l.from == e.name || l.to == e.name || l.via.contains(&e.name));
             if !routed && !e.auto && config.group_of(&e.name).is_none() {
-                self.warn_at(e.line, format!("{} has no routes: nothing goes to it or comes from it", e.name));
+                let text = match e.kind {
+                    Kind::Passthrough { .. } => format!("{} is not on any route: nothing is sent through it", e.name),
+                    _ => format!("{} has no routes: nothing goes to it or comes from it", e.name),
+                };
+                self.warn_at(e.line, text);
             }
         }
         let autos = config.endpoints.iter().filter(|e| e.auto).count();

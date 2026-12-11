@@ -1,7 +1,7 @@
 //! Draws the sample station in a few states and writes each as an HTML page (a terminal look-alike) and as plain
 //! text: `cargo run -p charon-tui --example render -- <dir>`.
 
-use std::{fmt::Write, path::Path};
+use std::path::Path;
 
 use charon_service::Request;
 use charon_tui::{
@@ -9,12 +9,7 @@ use charon_tui::{
     sample, view,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{
-    Terminal,
-    backend::TestBackend,
-    buffer::Buffer,
-    style::{Color, Modifier},
-};
+use ratatui::{Terminal, backend::TestBackend};
 
 fn key(app: &mut App, code: KeyCode) {
     app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
@@ -98,55 +93,6 @@ fn shot(dir: &Path, name: &str, w: u16, h: u16, app: &App) {
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
     terminal.draw(|f| view::draw(f, app)).unwrap();
     let buf = terminal.backend().buffer();
-    std::fs::write(dir.join(format!("{name}.txt")), text(buf)).unwrap();
-    std::fs::write(dir.join(format!("{name}.html")), html(buf)).unwrap();
-}
-
-fn text(buf: &Buffer) -> String {
-    let mut out = String::new();
-    for y in 0..buf.area.height {
-        let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
-        out.push_str(line.trim_end());
-        out.push('\n');
-    }
-    out
-}
-
-fn css(color: Color, default: &str) -> String {
-    match color {
-        Color::Rgb(r, g, b) => format!("rgb({r},{g},{b})"),
-        Color::Black => "#0c0e11".into(),
-        _ => default.into(),
-    }
-}
-
-fn html(buf: &Buffer) -> String {
-    let mut out = String::from(
-        "<!doctype html><meta charset=utf-8><style>body{margin:0;background:#0c0e11}pre{margin:0;padding:14px 16px;\
-         font:14px/1.3 'JetBrains Mono',monospace;color:#dfe2e8;background:#0c0e11;display:inline-block}b{font-weight:700}</style><pre>",
-    );
-    for y in 0..buf.area.height {
-        for x in 0..buf.area.width {
-            let cell = &buf[(x, y)];
-            let symbol = cell.symbol().replace('&', "&amp;").replace('<', "&lt;");
-            let (fg, bg) = (css(cell.fg, ""), css(cell.bg, ""));
-            let bold = cell.modifier.contains(Modifier::BOLD);
-            if fg.is_empty() && bg.is_empty() && !bold {
-                out.push_str(&symbol);
-                continue;
-            }
-            let mut style = String::new();
-            if !fg.is_empty() {
-                write!(style, "color:{fg};").unwrap();
-            }
-            if !bg.is_empty() {
-                write!(style, "background:{bg};").unwrap();
-            }
-            let tag = if bold { "b" } else { "span" };
-            write!(out, "<{tag} style=\"{style}\">{symbol}</{tag}>").unwrap();
-        }
-        out.push('\n');
-    }
-    out.push_str("</pre>");
-    out
+    std::fs::write(dir.join(format!("{name}.txt")), charon_tui::shot::text(buf)).unwrap();
+    std::fs::write(dir.join(format!("{name}.html")), charon_tui::shot::page(buf)).unwrap();
 }

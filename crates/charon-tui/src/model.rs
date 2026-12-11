@@ -1,7 +1,10 @@
 //! What the screen shows and what each key does. Nothing here draws or talks to the service: keys turn into
 //! requests, and responses and fresh status turn into state.
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use charon::{
     Config,
@@ -32,6 +35,8 @@ pub enum Then {
     AddEndpoint,
     /// "A -> C" or "A <> C"
     AddRoute,
+    /// "name address-of-side-a address-of-side-b"
+    AddProgram,
     /// A name for the discovered link.
     AddFound(String),
     SetLink(String),
@@ -72,6 +77,9 @@ pub enum Outcome {
 }
 
 /// The keys of a `[[route]]` entry, in the order the editor lists them.
+/// Rates are averaged over this long.
+const RATE_WINDOW: Duration = Duration::from_secs(2);
+
 pub const DETAIL_KEYS: [&str; 10] = [
     "enabled",
     "allow_msgs",
@@ -105,7 +113,9 @@ pub struct App {
     pub notes: Vec<String>,
     /// Frames per second in and out, by endpoint name.
     pub rates: HashMap<String, (f64, f64)>,
-    last: Option<(Instant, Counts)>,
+    /// Counters as read over the last couple of seconds, oldest first: rates are taken across all of it, so a
+    /// once-a-second sender reads 1.0 and not 0 and 2.0 by turns.
+    history: std::collections::VecDeque<(Instant, Counts)>,
     pub focus: Focus,
     pub item: usize,
     /// The selected line of the route list, and whether its right-to-left direction is the one picked.
@@ -128,7 +138,7 @@ impl Default for App {
             found: Vec::new(),
             notes: Vec::new(),
             rates: HashMap::new(),
-            last: None,
+            history: Default::default(),
             focus: Focus::Endpoints,
             item: 0,
             route: 0,
@@ -197,21 +207,20 @@ impl App {
     pub fn update(&mut self, status: Status, text: String, found: Vec<Found>, notes: Vec<String>, now: Instant) {
         let counts: HashMap<String, (u64, u64)> =
             status.snapshot.endpoints.iter().map(|e| (e.name.clone(), (e.frames_in, e.frames_out))).collect();
-        if let Some((at, before)) = &self.last {
-            let secs = now.saturating_duration_since(*at).as_secs_f64();
-            if secs >= 0.2 {
-                self.rates = counts
-                    .iter()
-                    .filter_map(|(name, (i, o))| {
-                        let (bi, bo) = before.get(name)?;
-                        Some((name.clone(), (i.saturating_sub(*bi) as f64 / secs, o.saturating_sub(*bo) as f64 / secs)))
-                    })
-                    .collect();
-                self.last = Some((now, counts));
-            }
-        } else {
-            self.last = Some((now, counts));
+        while self.history.len() > 1 && now.saturating_duration_since(self.history[1].0) >= RATE_WINDOW {
+            self.history.pop_front();
         }
+        // each endpoint against the oldest reading that has it, so a new one shows a rate at once
+        self.rates = counts
+            .iter()
+            .filter_map(|(name, (i, o))| {
+                let (at, (bi, bo)) = self.history.iter().find_map(|(at, c)| Some((at, c.get(name)?)))?;
+                let secs = now.saturating_duration_since(*at).as_secs_f64();
+                (secs >= 0.2)
+                    .then(|| (name.clone(), (i.saturating_sub(*bi) as f64 / secs, o.saturating_sub(*bo) as f64 / secs)))
+            })
+            .collect();
+        self.history.push_back((now, counts));
         if text != self.text || self.config.is_none() {
             self.config = Config::parse(&text).ok().map(|l| l.config);
             self.text = text;
@@ -241,7 +250,7 @@ impl App {
                 };
                 let what = match &forced {
                     Request::Edit { edit, .. } => match edit {
-                        Edit::EndpointAdd { name, .. } => format!("Add {name}"),
+                        Edit::EndpointAdd { name, .. } | Edit::ProgramAdd { name, .. } => format!("Add {name}"),
                         Edit::EndpointRemove { name } => format!("Remove {name}"),
                         Edit::EndpointSet { name, key, .. } => format!("Change {key} of {name}"),
                         Edit::RouteAdd { path } => format!("Add route {path}"),
@@ -335,6 +344,17 @@ impl App {
                 Some((name, link)) => Edit::EndpointAdd { name: name.to_string(), link: link.trim().to_string() },
                 None => {
                     self.message = Some(("a name, a space, then an address like udpin:0.0.0.0:14551".into(), true));
+                    return Outcome::Nothing;
+                }
+            },
+            Then::AddProgram => match text.split_whitespace().collect::<Vec<_>>()[..] {
+                [name, a, b] => Edit::ProgramAdd { name: name.into(), a: a.into(), b: b.into() },
+                _ => {
+                    self.message = Some((
+                        "a name, then the address of each side: gate udpout:127.0.0.1:14601 udpin:127.0.0.1:14602"
+                            .into(),
+                        true,
+                    ));
                     return Outcome::Nothing;
                 }
             },
@@ -447,6 +467,14 @@ impl App {
                     hint: "name address, e.g. gcs udpout:127.0.0.1:14550".into(),
                     text: String::new(),
                     then: Then::AddEndpoint,
+                });
+            }
+            (Focus::Endpoints, KeyCode::Char('p')) => {
+                self.modal = Some(Modal::Prompt {
+                    title: "Add program".into(),
+                    hint: "name, where Charon sends to it (side a), where it sends back (side b)".into(),
+                    text: String::new(),
+                    then: Then::AddProgram,
                 });
             }
             (Focus::Endpoints, code) => {
@@ -564,6 +592,22 @@ mod tests {
             },
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_once_a_second_sender_reads_one_per_second() {
+        let mut app = App::default();
+        let start = Instant::now();
+        let mut status = sample::status();
+        let mut seen = Vec::new();
+        for half in 0..10u64 {
+            status.snapshot.endpoints[0].frames_in = 100 + half / 2;
+            app.update(status.clone(), String::new(), vec![], vec![], start + Duration::from_millis(500 * half));
+            if half >= 4 {
+                seen.push(app.rates[&status.snapshot.endpoints[0].name].0);
+            }
+        }
+        assert!(seen.iter().all(|r| (0.9..=1.1).contains(r)), "{seen:?}");
     }
 
     #[test]

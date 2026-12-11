@@ -50,6 +50,12 @@ pub enum Edit {
         name: String,
         link: String,
     },
+    /// A passthrough endpoint: the program's two sides.
+    ProgramAdd {
+        name: String,
+        a: String,
+        b: String,
+    },
     /// Also removes the endpoint from routes, route detail, `via` chains and groups.
     EndpointRemove {
         name: String,
