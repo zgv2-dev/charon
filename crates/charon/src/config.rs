@@ -813,7 +813,9 @@ impl Parser<'_> {
                 let clash = match (addr, same) {
                     (Addr::Serial { port: a, .. }, Addr::Serial { port: b, .. }) => a.eq_ignore_ascii_case(b),
                     (Addr::UdpIn(a), Addr::UdpIn(b)) | (Addr::TcpServer(a), Addr::TcpServer(b)) => {
-                        a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+                        a.port() != 0
+                            && a.port() == b.port()
+                            && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
                     }
                     (a, b) => a == b,
                 };
