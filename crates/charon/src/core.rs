@@ -69,6 +69,7 @@ pub enum Event {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PassState {
     /// No route crosses it in this direction.
     #[default]
@@ -82,6 +83,7 @@ pub enum PassState {
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PassStat {
     pub name: String,
     pub enabled: bool,
@@ -102,6 +104,7 @@ pub struct Snapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EndpointStat {
     pub name: String,
     pub auto: bool,
@@ -125,6 +128,7 @@ pub struct EndpointStat {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SystemStat {
     pub sysid: u8,
     pub compid: u8,
@@ -135,6 +139,7 @@ pub struct SystemStat {
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LegStat {
     pub from: String,
     pub to: String,

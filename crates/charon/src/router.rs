@@ -40,6 +40,7 @@ const TICK: Duration = Duration::from_millis(250);
 const DETACHED: usize = usize::MAX;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Event {
     /// A failover group moved its traffic to another link.
     Active { group: String, link: String },
@@ -50,6 +51,7 @@ pub enum Event {
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Snapshot {
     pub endpoints: Vec<core::EndpointStat>,
     pub legs: Vec<core::LegStat>,
@@ -63,6 +65,7 @@ pub struct Snapshot {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TlogStat {
     pub endpoint: String,
     pub path: std::path::PathBuf,
@@ -70,6 +73,7 @@ pub struct TlogStat {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LinkStat {
     pub name: String,
     pub addr: Addr,

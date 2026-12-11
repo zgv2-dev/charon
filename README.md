@@ -48,11 +48,38 @@ group_mode = "failover"          # default: one link carries traffic, both ways;
 
 Loading is strict: an unknown key, message name or endpoint is an error with its line.
 
-## Command
+## Service
+
+`charon run` with nothing after it runs the service. It owns `charon.toml` in Charon's own folder (`%APPDATA%\Charon`, `~/Library/Application Support/Charon`, `~/.config/charon`; `CHARON_HOME` overrides it), routes from it, and answers clients over a pipe that only the same user can open. There is no network API. The first start makes an empty config.
+
+`charon ctl` talks to the running service:
+
+```
+charon ctl status                         # endpoints, links, routes, counters, warnings
+charon ctl add fc udpin:0.0.0.0:14551
+charon ctl add gcs udpout:127.0.0.1:14550
+charon ctl route "fc <-> gcs"
+charon ctl detail "gcs -> fc" disarmed_only '["PARAM_SET"]'
+charon ctl set fc tlog true
+charon ctl unroute "gcs -> fc"            # one direction of a route, or all of it
+charon ctl disable gcs
+charon ctl apply other.toml               # replace the whole config
+charon ctl discover 10                    # listen on 14550 and 14551 for 10 s, list serial ports
+charon ctl watch                          # events as they happen
+charon ctl stop
+```
+
+Every change is checked first and refused with the line of each problem if it doesn't load; then it is applied and written to `charon.toml`, keeping the file's comments. Links whose name and address didn't change stay open. A change that touches an endpoint carrying an armed vehicle is refused unless `--force` is given. A file edited by hand is picked up within a second; if it doesn't load, the last good config keeps running and `status` says why.
+
+Discovery only looks: what it finds is listed, never routed, and stays listed until `charon ctl discover clear`.
+
+To have the service start with the machine, run `charon run` from a systemd user unit, a login item or Task Scheduler. A tray icon comes with the GUI.
+
+## Without the service
 
 ```
 charon check charon.toml              # every problem with its line, or the config as understood
-charon run charon.toml --stats 5      # route in the foreground, counters every 5 s
+charon run charon.toml --stats 5      # route this file in the foreground, counters every 5 s
 charon run -e fc=udpin:0.0.0.0:14551 -e gcs=udpout:127.0.0.1:14550 -r "fc <-> gcs"
 ```
 
@@ -76,6 +103,8 @@ router.apply(new_config).await?;            // unchanged links stay open
 ```
 
 `charon::core::Core` is the routing engine alone, with no sockets and no clock, for tests and simulations.
+
+`charon-service` is the service as a crate: `server::run` and a `Client` that speaks its line-per-request JSON, for programs that want to drive a running Charon.
 
 ## Passthrough
 
@@ -112,4 +141,4 @@ Files are named `<endpoint>-<UTC date>-<time>.tlog`, in the format Mission Plann
 
 ## Not built yet
 
-The background service, TUI, GUI and discovery come next.
+The TUI and GUI, mDNS, serial probing, the `charon-watch` helper for finding MAVLink on any port, and signing.

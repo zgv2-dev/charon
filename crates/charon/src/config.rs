@@ -148,6 +148,7 @@ impl Gate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Issue {
     /// 1-based; 0 when the issue has no place in the file.
     pub line: usize,
@@ -925,7 +926,7 @@ fn check_name(name: &str) -> Result<(), String> {
 }
 
 /// `A <-> C` or `A -> C` as (from, to, two-way).
-fn split_path(text: &str) -> Result<(String, String, bool), String> {
+pub fn split_path(text: &str) -> Result<(String, String, bool), String> {
     let (a, b, both) = if let Some((a, b)) = text.split_once("<->") {
         (a, b, true)
     } else if let Some((a, b)) = text.split_once("->") {

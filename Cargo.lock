@@ -55,6 +55,7 @@ name = "charon"
 version = "0.3.0"
 dependencies = [
  "mavlink",
+ "serde",
  "serde_json",
  "socket2",
  "tempfile",
@@ -70,9 +71,27 @@ name = "charon-app"
 version = "0.3.0"
 dependencies = [
  "charon",
+ "charon-service",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "charon-service"
+version = "0.3.0"
+dependencies = [
+ "charon",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-serial",
+ "toml_edit",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

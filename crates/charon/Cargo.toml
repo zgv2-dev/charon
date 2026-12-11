@@ -6,7 +6,12 @@ edition.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Serialize and Deserialize for the snapshot and event types, for programs that pass them on.
+serde = ["dep:serde"]
+
 [dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
 mavlink = { version = "0.19.1", default-features = false, features = ["std", "dialect-ardupilotmega", "mav2-message-extensions"] }
 socket2 = "0.6.5"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }

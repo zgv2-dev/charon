@@ -1,5 +1,7 @@
-//! The `charon` command. For now it works from a file or from flags, in the foreground:
-//! `charon check charon.toml` and `charon run charon.toml`.
+//! The `charon` command: `check` a file, `run` the service (or a file, or flags, with no service), and `ctl` to
+//! talk to a running service.
+
+mod ctl;
 
 use std::{process::ExitCode, time::Duration};
 
@@ -12,8 +14,11 @@ use charon::{
 const USAGE: &str = "\
 charon, a MAVLink router
 
+  charon run                     run the service: it owns charon.toml in Charon's folder and answers ctl
+  charon ctl COMMAND             talk to the running service (charon ctl help lists the commands)
+
   charon check FILE              read a config and report every problem with its line
-  charon run FILE [--stats [N]]  route in the foreground until Ctrl+C
+  charon run FILE [--stats [N]]  no service: route this file in the foreground until Ctrl+C
   charon run --endpoint NAME=ADDRESS ... --route \"A <-> C\" ... [--stats [N]]
                                  the same without a file
 
@@ -26,7 +31,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("check") => check(&args[1..]),
+        Some("run") if args.len() == 1 => service(),
         Some("run") => run(&args[1..]),
+        Some("ctl") => ctl::main(&args[1..]),
         Some("--version" | "-V") => {
             println!("charon {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -45,6 +52,37 @@ fn main() -> ExitCode {
 fn usage(problem: &str) -> ExitCode {
     eprintln!("{problem}\n\n{USAGE}");
     ExitCode::from(2)
+}
+
+fn logging() {
+    tracing_subscriber::fmt()
+        .with_target(false)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+/// The service, in the foreground of whatever started it (a terminal, systemd, a login item).
+fn service() -> ExitCode {
+    logging();
+    let dir = charon::platform::data_dir();
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("charon: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(charon_service::server::run(&dir, async {
+        let _ = tokio::signal::ctrl_c().await;
+    }));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("charon: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn load(file: &str) -> Result<Loaded, ExitCode> {
@@ -78,7 +116,7 @@ fn check(args: &[String]) -> ExitCode {
 }
 
 /// The config as Charon understood it, so a person can see that it matches what they meant.
-fn describe(config: &Config) -> String {
+pub fn describe(config: &Config) -> String {
     let mut out = String::from("endpoints\n");
     let width = config.endpoints.iter().map(|e| e.name.chars().count()).max().unwrap_or(0);
     for e in &config.endpoints {
@@ -200,11 +238,7 @@ fn run(args: &[String]) -> ExitCode {
             Err(errors) => return report("charon", &errors),
         },
     };
-    tracing_subscriber::fmt()
-        .with_target(false)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-        .with_writer(std::io::stderr)
-        .init();
+    logging();
     for w in &loaded.warnings {
         tracing::warn!("{w}");
     }
@@ -249,7 +283,7 @@ fn run(args: &[String]) -> ExitCode {
     })
 }
 
-fn state_text(state: &State) -> String {
+pub fn state_text(state: &State) -> String {
     match state {
         State::Listening { peers: 0 } => "listening, nobody there".into(),
         State::Listening { peers: 1 } => "listening, 1 far end".into(),
@@ -259,7 +293,7 @@ fn state_text(state: &State) -> String {
     }
 }
 
-fn table(snap: &Snapshot) -> String {
+pub fn table(snap: &Snapshot) -> String {
     let mut out = String::from("\nendpoint          in frames   out frames   lost   systems\n");
     for e in &snap.endpoints {
         let systems: Vec<String> = e

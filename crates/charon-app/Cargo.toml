@@ -1,6 +1,6 @@
 [package]
 name = "charon-app"
-description = "The charon command: check a config, run the router."
+description = "The charon command: check a config, run the router or the service, and talk to a running service."
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
@@ -12,6 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 charon = { path = "../charon" }
+charon-service = { path = "../charon-service" }
+serde_json = "1"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time"] }
 tracing.workspace = true
 tracing-subscriber = "0.3.23"

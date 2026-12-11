@@ -54,6 +54,7 @@ pub struct Counters {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum State {
     /// A UDP port or TCP server, with this many far ends heard from recently or connected.
     Listening { peers: usize },
