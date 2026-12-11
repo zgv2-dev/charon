@@ -422,6 +422,9 @@ impl App {
         let edit = |edit: Edit| Outcome::Send(vec![Request::Edit { edit, force: false }]);
         match (self.focus, key.code) {
             (_, KeyCode::Char('q')) => return Outcome::Quit,
+            (_, KeyCode::Char('1')) => self.focus = Focus::Endpoints,
+            (_, KeyCode::Char('2')) => self.focus = Focus::Routes,
+            (_, KeyCode::Char('3')) => self.focus = Focus::Discovered,
             (_, KeyCode::Tab) => {
                 self.focus = match self.focus {
                     Focus::Endpoints => Focus::Routes,

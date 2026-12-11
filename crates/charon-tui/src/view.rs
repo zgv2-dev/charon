@@ -164,25 +164,56 @@ pub fn draw(f: &mut Frame, app: &App) {
         return;
     }
     let main = Rect { height: full.height.saturating_sub(2), ..full };
-    let left_w = (full.width / 2).clamp(36.min(full.width), 62);
-    let wanted = (app.items().len().max(app.endpoints().len()) + 3) as u16;
-    let top_h = wanted.clamp(5, (main.height * 3 / 5).max(5)).min(main.height);
-    let right = Rect { x: left_w + 1, width: full.width.saturating_sub(left_w + 1), ..main };
-    let endpoints = Rect { x: 0, y: 0, width: left_w.saturating_sub(1), height: top_h };
-    let routes = Rect { height: top_h, ..right };
-    let detail = Rect { x: 0, y: top_h, width: left_w.saturating_sub(1), height: main.height - top_h };
-    let discovered = Rect { y: top_h, height: main.height - top_h, ..right };
-    for y in 0..main.height {
-        buf[(left_w.saturating_sub(1), y)].set_symbol("│").set_fg(LINE);
+    // one page at a time: its list on top, what is selected in it below
+    let lines = match app.focus {
+        Focus::Endpoints => app.items().len() + 3,
+        Focus::Routes => app.pairs().len() + 2,
+        Focus::Discovered => 0,
+    } as u16;
+    let list_h = lines.clamp(4, (main.height / 2).max(4)).min(main.height);
+    // the lists put their own name on their first line; here the page bar goes over it
+    // lines stay readable on a very wide terminal: nothing is spread further than this
+    let body = Rect { y: 1, height: main.height.saturating_sub(1), width: main.width.min(100), ..main };
+    let list_h = list_h.min(body.height);
+    let list = Rect { height: list_h, ..body };
+    let detail = Rect { y: body.y + list_h, height: body.height - list_h, ..body };
+    match app.focus {
+        Focus::Endpoints => {
+            draw_endpoints(buf, list, app);
+            draw_endpoint_detail(buf, detail, app);
+        }
+        Focus::Routes => {
+            draw_routes(buf, list, app);
+            draw_route_detail(buf, detail, app);
+        }
+        Focus::Discovered => draw_discovered(buf, Rect { y: 2, height: body.height.saturating_sub(1), ..body }, app),
     }
-    draw_endpoints(buf, endpoints, app);
-    draw_routes(buf, routes, app);
-    if app.focus == Focus::Routes {
-        draw_route_detail(buf, detail, app);
-    } else {
-        draw_endpoint_detail(buf, detail, app);
+    if app.focus != Focus::Discovered {
+        // the list's own name line becomes the gap under the page bar
+        for x in 0..full.width {
+            buf[(x, 1)].reset();
+        }
     }
-    draw_discovered(buf, discovered, app);
+    let mut x = 0;
+    for (n, (page, name)) in
+        [(Focus::Endpoints, "Endpoints"), (Focus::Routes, "Routes"), (Focus::Discovered, "Discovered")]
+            .iter()
+            .enumerate()
+    {
+        let text = format!(" {} {name} ", n + 1);
+        let style = if *page == app.focus {
+            Style::new().bg(ACCENT).fg(Color::Black).add_modifier(Modifier::BOLD)
+        } else {
+            dim()
+        };
+        buf.set_stringn(x, 0, " ".repeat(full.width as usize - x as usize), (full.width - x) as usize, Style::new());
+        let (nx, _) = buf.set_stringn(x, 0, &text, (full.width - x) as usize, style);
+        x = nx + 1;
+    }
+    let right = "Tab next page   q quit";
+    if full.width as usize > x as usize + right.len() + 2 {
+        buf.set_stringn(full.width - right.len() as u16, 0, right, right.len(), dim());
+    }
     draw_bottom(buf, Rect { y: main.height, height: full.height - main.height, ..full }, app);
     if let Some(modal) = &app.modal {
         draw_modal(f, modal, app);
@@ -539,7 +570,7 @@ fn draw_route_detail(buf: &mut Buffer, area: Rect, app: &App) {
 fn draw_discovered(buf: &mut Buffer, area: Rect, app: &App) {
     let focused = app.focus == Focus::Discovered;
     let listening = app.status.as_ref().is_some_and(|s| s.discovering);
-    title(buf, area, "Discovered", focused, if listening { "listening on 14550 and 14551" } else { "not listening" });
+    title(buf, area, if listening { "Listening on 14550 and 14551" } else { "Not listening" }, false, "");
     let mut l = Lines { buf, area, y: area.y + 1 };
     if app.found.is_empty() {
         let text =
@@ -597,16 +628,10 @@ fn draw_bottom(buf: &mut Buffer, area: Rect, app: &App) {
     buf.set_stringn(area.x, area.y, &text, area.width as usize, style);
     let keys = match app.focus {
         Focus::Endpoints => "a add   Enter address   e on/off   t record   d remove",
-        Focus::Routes => {
-            "a add   d remove   Space on/off   Left/Right direction   b add this direction   Enter settings"
-        }
+        Focus::Routes => "a add   d remove   Space on/off   Left/Right direction   b add direction   Enter settings",
         Focus::Discovered => "s listen on/off   a add as endpoint   c clear",
     };
     buf.set_stringn(area.x, area.y + 1, keys, area.width as usize, dim());
-    let right = "Tab next pane   q quit";
-    if area.width as usize > keys.chars().count() + right.len() + 3 {
-        buf.set_stringn(area.right() - right.len() as u16, area.y + 1, right, right.len(), dim());
-    }
 }
 
 fn draw_modal(f: &mut Frame, modal: &Modal, app: &App) {
