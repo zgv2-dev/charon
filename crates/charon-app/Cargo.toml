@@ -1,0 +1,17 @@
+[package]
+name = "charon-app"
+description = "The charon command: check a config, run the router."
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "charon"
+path = "src/main.rs"
+
+[dependencies]
+charon = { path = "../charon" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time"] }
+tracing.workspace = true
+tracing-subscriber = "0.3.23"

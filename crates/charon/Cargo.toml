@@ -1,0 +1,24 @@
+[package]
+name = "charon"
+description = "A MAVLink router: any number of endpoints, joined by explicit routes with per-route filters. A library with no UI."
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+mavlink = { version = "0.19.1", default-features = false, features = ["std", "dialect-ardupilotmega", "mav2-message-extensions"] }
+socket2 = "0.6.5"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio-serial = { version = "5.5.0", default-features = false }
+toml_edit = "0.25"
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinSock"] }
+
+[dev-dependencies]
+mavlink = { version = "0.19.1", default-features = false, features = ["std", "dialect-ardupilotmega", "mav2-message-extensions", "serde"] }
+serde_json = "1"
+tempfile = "3.27.0"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "test-util"] }

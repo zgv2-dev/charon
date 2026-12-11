@@ -16,17 +16,21 @@ pub struct Tlog {
 }
 
 impl Tlog {
+    /// `flight-<unix secs>.tlog`; a second file in the same second (a quick cut) gets `-1`, `-2`, ...
+    /// An existing file is never truncated.
     pub fn create(dir: &Path) -> io::Result<Tlog> {
         std::fs::create_dir_all(dir)?;
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let path = dir.join(format!("flight-{secs}.tlog"));
-        Ok(Tlog {
-            file: File::create_new(&path)?, // a cut within the same second must not truncate the last file
-            path,
-        })
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        for n in 0..1000 {
+            let name = if n == 0 { format!("flight-{secs}.tlog") } else { format!("flight-{secs}-{n}.tlog") };
+            let path = dir.join(name);
+            match File::create_new(&path) {
+                Ok(file) => return Ok(Tlog { file, path }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "too many tlogs in one second"))
     }
 
     pub fn path(&self) -> &Path {
@@ -35,11 +39,7 @@ impl Tlog {
 
     /// One write per datagram, so a crash loses at most the datagram in flight.
     pub fn write(&mut self, datagram: &[u8], at: SystemTime) -> io::Result<()> {
-        let us = (at
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64)
-            .to_be_bytes();
+        let us = (at.duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64).to_be_bytes();
         let mut buf = Vec::with_capacity(datagram.len() + 16);
         for f in frames(datagram) {
             buf.extend_from_slice(&us);
