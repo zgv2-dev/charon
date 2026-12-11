@@ -628,7 +628,7 @@ fn draw_bottom(buf: &mut Buffer, area: Rect, app: &App) {
     buf.set_stringn(area.x, area.y, &text, area.width as usize, style);
     let keys = match app.focus {
         Focus::Endpoints => "a add   Enter address   e on/off   t record   d remove",
-        Focus::Routes => "a add   d remove   Space on/off   Left/Right direction   b add direction   Enter settings",
+        Focus::Routes => "a add  d remove  Space on/off  Left/Right direction  b add it  Enter settings",
         Focus::Discovered => "s listen on/off   a add as endpoint   c clear",
     };
     buf.set_stringn(area.x, area.y + 1, keys, area.width as usize, dim());
