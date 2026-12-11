@@ -58,6 +58,7 @@ Loading is strict: an unknown key, message name or endpoint is an error with its
 charon ctl status                         # endpoints, links, routes, counters, warnings
 charon ctl add fc udpin:0.0.0.0:14551
 charon ctl add gcs udpout:127.0.0.1:14550
+charon ctl add gate udpout:127.0.0.1:14601 udpin:127.0.0.1:14602   # a program: side a, side b
 charon ctl route "fc <-> gcs"
 charon ctl detail "gcs -> fc" disarmed_only '["PARAM_SET"]'
 charon ctl set fc tlog true
@@ -139,6 +140,12 @@ tlog = true            # everything received from fc and everything sent to it
 
 Files are named `<endpoint>-<UTC date>-<time>.tlog`, in the format Mission Planner and QGC read, and are cut at 256 MB. When a limit is reached, the oldest of Charon's own recordings go; other `.tlog` files in the folder are never touched.
 
+## In a terminal
+
+`charon tui` shows the running service on three pages: Endpoints, Routes and Discovered (Tab, or 1, 2, 3). Each page is a list with the selected line's detail under it, and its keys are on the bottom line. Everything `charon ctl` can change can be changed here, with the same armed check: a change that reaches an armed vehicle asks first.
+
+On an empty config: `a` on page 1 adds an endpoint (`fc udpin:0.0.0.0:14551`), `p` adds a program (`gate udpout:127.0.0.1:14601 udpin:127.0.0.1:14602`), `a` on page 2 adds a route (`fc <> gcs`, or `fc -> gcs` for one way), and Enter on a route opens its settings, where `via` names the programs it crosses.
+
 ## Not built yet
 
-The TUI and GUI, mDNS, serial probing, the `charon-watch` helper for finding MAVLink on any port, and signing.
+The GUI, mDNS, serial probing, the `charon-watch` helper for finding MAVLink on any port, and signing.
