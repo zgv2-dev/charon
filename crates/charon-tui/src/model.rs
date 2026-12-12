@@ -151,6 +151,26 @@ impl Default for App {
     }
 }
 
+/// A route setting as typed, as the TOML the config takes. A bare list of words is what people type:
+/// `ATTITUDE, PARAM_*` becomes `["ATTITUDE", "PARAM_*"]`. Nothing typed takes the setting away.
+pub fn typed_value(key: &str, text: &str) -> Option<String> {
+    match text.trim() {
+        "" => None,
+        t if t.starts_with('[') || t == "true" || t == "false" => Some(t.to_string()),
+        t => {
+            let words = t.split([',', ' ']).filter(|w| !w.is_empty());
+            let quoted = |w: &str| {
+                if w.parse::<u32>().is_ok() && !key.ends_with("msgs") && key != "disarmed_only" {
+                    w.to_string()
+                } else {
+                    format!("{w:?}")
+                }
+            };
+            Some(format!("[{}]", words.map(quoted).collect::<Vec<_>>().join(", ")))
+        }
+    }
+}
+
 impl App {
     pub fn endpoints(&self) -> &[EndpointStat] {
         self.status.as_ref().map_or(&[], |s| &s.snapshot.endpoints)
@@ -256,6 +276,8 @@ impl App {
                         Edit::RouteAdd { path } => format!("Add route {path}"),
                         Edit::RouteRemove { path } => format!("Remove route {path}"),
                         Edit::DetailSet { path, key, .. } => format!("Change {key} of {path}"),
+                        Edit::EndpointRename { name, to } => format!("Rename {name} to {to}"),
+                        Edit::TlogSet { key, .. } => format!("Change the recording setting {key}"),
                     },
                     _ => "Change the config".to_string(),
                 };
@@ -364,22 +386,7 @@ impl App {
             Then::AddFound(link) => Edit::EndpointAdd { name: text.to_string(), link },
             Then::SetLink(name) => Edit::EndpointSet { name, key: "link".into(), value: Some(text.to_string()) },
             Then::Detail { path, key } => {
-                // a bare list of words is what people type: ATTITUDE, PARAM_* -> ["ATTITUDE", "PARAM_*"]
-                let value = match text {
-                    "" => None,
-                    t if t.starts_with('[') || t == "true" || t == "false" => Some(t.to_string()),
-                    t => {
-                        let words = t.split([',', ' ']).filter(|w| !w.is_empty());
-                        let quoted = |w: &str| {
-                            if w.parse::<u32>().is_ok() && !key.ends_with("msgs") && key != "disarmed_only" {
-                                w.to_string()
-                            } else {
-                                format!("{w:?}")
-                            }
-                        };
-                        Some(format!("[{}]", words.map(quoted).collect::<Vec<_>>().join(", ")))
-                    }
-                };
+                let value = typed_value(key, text);
                 Edit::DetailSet { path, key: key.to_string(), value }
             }
         };
@@ -393,7 +400,7 @@ impl App {
 
     /// The `[[route]]` path a key of this leg is written under. `via` of a two-way route lives on the route as
     /// it is written in `routes`; everything else is per direction.
-    fn detail_path(&self, from: &str, to: &str, key: &str) -> String {
+    pub fn detail_path(&self, from: &str, to: &str, key: &str) -> String {
         let two_way = self.leg_cfg(from, to).is_some_and(|l| l.two_way);
         if key == "via" && two_way {
             let (ab, ba) = (format!("{from} <-> {to}"), format!("{to} <-> {from}"));

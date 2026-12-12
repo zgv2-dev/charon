@@ -146,6 +146,16 @@ Files are named `<endpoint>-<UTC date>-<time>.tlog`, in the format Mission Plann
 
 On an empty config: `a` on page 1 adds an endpoint (`fc udpin:0.0.0.0:14551`), `p` adds a program (`gate udpout:127.0.0.1:14601 udpin:127.0.0.1:14602`), `a` on page 2 adds a route (`fc <> gcs`, or `fc -> gcs` for one way), and Enter on a route opens its settings, where `via` names the programs it crosses.
 
+## In a window
+
+`charon-gui` (Windows; macOS is next) is the same service on one canvas: endpoints are cards, routes are the lines between them, and whatever is selected opens at the right. Build it with `cargo build --release -p charon-gui`.
+
+- It joins the running service. When none is running it runs one itself, which then lasts as long as the app.
+- Closing the window leaves the routing going and an icon in the notification area; its menu has Quit. Quitting while a vehicle is armed asks first.
+- A route is drawn from the small ring under an endpoint card to any ring of another card. Addresses under Heard can be dragged onto the canvas.
+- Enter saves a text box, Esc puts it back. Delete removes the selected route; an endpoint is removed with Remove in its panel.
+- Card positions, the canvas view and the accent are kept in `layout.toml` beside `charon.toml`. The service never reads it.
+
 ## Not built yet
 
-The GUI, mDNS, serial probing, the `charon-watch` helper for finding MAVLink on any port, and signing.
+The macOS window, mDNS, serial probing, the `charon-watch` helper for finding MAVLink on any port, and signing.

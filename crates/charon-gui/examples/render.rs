@@ -152,6 +152,7 @@ fn main() {
         armed: "fc".into(),
         what: "Removing planner to fc changes what reaches it.".into(),
         action: "remove".into(),
+        then: charon_gui::Then::Nothing,
     });
     stage.shot(dir, "7-armed", &mut g, rest.clone());
 

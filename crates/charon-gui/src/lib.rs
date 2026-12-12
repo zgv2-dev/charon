@@ -4,10 +4,16 @@
 
 use std::collections::HashMap;
 
-use charon::{core::PassState, frame::msg_name, link};
-use charon_tui::model::{App, Pair};
+use charon::{
+    config::{Kind, OnFail},
+    core::PassState,
+    frame::msg_name,
+    link,
+};
+use charon_service::proto::{Edit, Request, Response};
+use charon_tui::model::{App, Pair, typed_value};
 use vitrum::{
-    Color, Fonts, Input, Memory, Pt, Rect, Scene, Theme, Ui,
+    Color, CursorIcon, Fonts, Input, Memory, Pt, Rect, Scene, Theme, Ui,
     canvas::{Event, Look, Port, PortRef, Sel, Side, View},
     pt,
     ui::{Align, Save, WindowIcon, id},
@@ -17,6 +23,8 @@ pub const TITLE_H: f32 = 44.0;
 const LIST_W: f32 = 216.0;
 const PANEL_W: f32 = 320.0;
 const CARD: (f32, f32) = (212.0, 84.0);
+/// The port under an endpoint card that new routes are drawn from.
+const SPARE: u32 = 1000;
 /// The accents offered in Settings. The first, the kit's neutral, is the default.
 pub const ACCENTS: [(&str, Option<u32>); 5] = [
     ("Neutral", None),
@@ -39,7 +47,34 @@ pub struct Confirm {
     pub armed: String,
     pub what: String,
     pub action: String,
+    /// What the held button does.
+    pub then: Then,
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Then {
+    /// Nothing: a picture of the box.
+    Nothing,
+    Send(Request),
+    Act(Act),
+}
+
+/// What the window itself should do, for whoever owns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    Minimize,
+    Maximize,
+    /// The close button: the window goes, the routing stays.
+    Close,
+    /// End the app; a service this window started ends with it.
+    Quit,
+    /// Stop the service, whoever started it, and end the app.
+    Stop,
+    ShowFolder,
+}
+
+pub mod layout;
+pub mod service;
 
 pub struct Gui {
     pub app: App,
@@ -58,7 +93,22 @@ pub struct Gui {
     pub settings: bool,
     /// Which direction of the selected route the panel shows: false is a to b.
     pub back: bool,
-    drafts: HashMap<String, String>,
+    /// Requests for the service, in the order the user made them. The owner sends them and hands each answer
+    /// to [`Gui::on_response`].
+    pub send: Vec<Request>,
+    pub acts: Vec<Act>,
+    /// A card was moved or the accent changed: layout.toml should be written.
+    pub moved: bool,
+    /// Why the service refused the last change.
+    pub message: Option<String>,
+    /// From the last frame: the cursor, where clicks go to controls, and when to draw again without input.
+    pub frame: (CursorIcon, Vec<Rect>, Option<f64>),
+    /// Text a box copied (Ctrl+C) in the last frame.
+    pub clipboard: Option<String>,
+    /// Where a heard address was dropped on the canvas: the endpoint made from it goes there.
+    drop_at: Option<Pt>,
+    /// Text boxes: what is typed, and the saved value it was typed over.
+    drafts: HashMap<String, (String, String)>,
 }
 
 /// One line on the canvas: a route, or one stretch of a route that crosses programs.
@@ -112,6 +162,13 @@ impl Gui {
             confirm: None,
             settings: false,
             back: false,
+            send: Vec::new(),
+            acts: Vec::new(),
+            moved: false,
+            message: None,
+            frame: Default::default(),
+            clipboard: None,
+            drop_at: None,
             drafts: HashMap::new(),
         }
     }
@@ -122,6 +179,113 @@ impl Gui {
             Some(h) => Theme::default().with_accent(Color::hex(h)),
             None => Theme::default(),
         };
+    }
+
+    fn edit(&mut self, edit: Edit) {
+        self.message = None;
+        self.send.push(Request::Edit { edit, force: false });
+    }
+
+    /// What the service answered to a request from [`Gui::send`].
+    pub fn on_response(&mut self, request: &Request, response: Response) {
+        match response {
+            Response::Armed { endpoints } => {
+                let (what, action) = match request {
+                    Request::Edit { edit, .. } => match edit {
+                        Edit::EndpointRemove { name } => {
+                            (format!("Removing {name} changes what reaches it."), "remove")
+                        }
+                        Edit::RouteRemove { path } => (format!("Removing {path} changes what reaches it."), "remove"),
+                        Edit::RouteAdd { path } => (format!("Adding {path} changes what reaches it."), "add"),
+                        Edit::EndpointAdd { name, .. } | Edit::ProgramAdd { name, .. } => {
+                            (format!("Adding {name} changes what reaches it."), "add")
+                        }
+                        Edit::EndpointRename { name, to } => {
+                            (format!("Renaming {name} to {to} reopens its route."), "rename")
+                        }
+                        Edit::EndpointSet { name, key, .. } => {
+                            (format!("Changing {key} of {name} reaches it."), "change")
+                        }
+                        Edit::DetailSet { path, key, .. } => {
+                            (format!("Changing {key} of {path} reaches it."), "change")
+                        }
+                        Edit::TlogSet { .. } => ("This change reaches it.".to_string(), "change"),
+                    },
+                    _ => ("This change reaches it.".to_string(), "change"),
+                };
+                let forced = match request.clone() {
+                    Request::Edit { edit, .. } => Request::Edit { edit, force: true },
+                    other => other,
+                };
+                self.confirm = Some(Confirm {
+                    armed: endpoints.join(", "),
+                    what,
+                    action: action.into(),
+                    then: Then::Send(forced),
+                });
+            }
+            Response::Issues { errors, .. } if !errors.is_empty() => {
+                self.message = Some(errors.iter().map(|e| e.text.clone()).collect::<Vec<_>>().join("; "));
+            }
+            Response::Error { text } => self.message = Some(text),
+            _ => {}
+        }
+    }
+
+    /// The window is being closed for good (the tray's Quit). While a vehicle is armed this asks first, in the
+    /// window, and returns false.
+    pub fn may_quit(&mut self, act: Act) -> bool {
+        let armed: Vec<&str> =
+            self.app.endpoints().iter().filter(|e| self.app.armed(e)).map(|e| e.name.as_str()).collect();
+        if armed.is_empty() {
+            return true;
+        }
+        self.confirm = Some(Confirm {
+            armed: armed.join(", "),
+            what: "Quitting stops the routing.".into(),
+            action: "quit".into(),
+            then: Then::Act(act),
+        });
+        false
+    }
+
+    /// Cards that have no place yet (new, or a first run) go to the first free spot of a grid.
+    fn place(&mut self) {
+        let names: Vec<String> = (self.app.endpoints().iter().map(|e| e.name.clone()))
+            .chain(self.app.programs().iter().map(|p| p.name.clone()))
+            .collect();
+        for name in names {
+            if self.at.contains_key(&name) {
+                continue;
+            }
+            let free = |p: Pt| {
+                !self.at.values().any(|q| (q.x - p.x).abs() < CARD.0 + 20.0 && (q.y - p.y).abs() < CARD.1 + 20.0)
+            };
+            let spot = self.drop_at.take().filter(|p| free(*p)).unwrap_or_else(|| {
+                (0..400)
+                    .map(|i| pt(30.0 + (i / 4) as f32 * 266.0, 50.0 + (i % 4) as f32 * 140.0))
+                    .find(|p| free(*p))
+                    .unwrap_or(pt(30.0, 50.0))
+            });
+            self.at.insert(name, spot);
+            self.moved = true;
+        }
+    }
+
+    /// The text of box `key`, following the saved `value` until someone types in it.
+    fn draft(&mut self, key: &str, value: &str) -> &mut String {
+        let d = self.drafts.entry(key.to_string()).or_insert_with(|| (value.to_string(), value.to_string()));
+        if d.0 == d.1 && d.1 != value {
+            *d = (value.to_string(), value.to_string());
+        }
+        &mut d.0
+    }
+
+    /// The box was saved (Enter) or given up (Esc).
+    fn settle(&mut self, key: &str, keep: bool) {
+        if let Some(d) = self.drafts.get_mut(key) {
+            if keep { d.1 = d.0.clone() } else { d.0 = d.1.clone() }
+        }
     }
 
     fn node(&self, name: &str) -> u64 {
@@ -170,6 +334,7 @@ impl Gui {
 
     /// One frame of the window at `w` x `h`.
     pub fn draw(&mut self, input: &Input, w: f32, h: f32) -> Scene {
+        self.place();
         let fonts = std::mem::take(&mut self.fonts);
         let mut mem = std::mem::take(&mut self.mem);
         let mut ui = Ui::new(&fonts, input, &mut mem);
@@ -194,15 +359,19 @@ impl Gui {
         if let Some(e) = self.app.status.as_ref().and_then(|s| s.file_errors.first()) {
             let s = format!("charon.toml line {}: {}", e.line, e.text);
             ui.text(Rect::new(x, 0.0, w - x - 330.0, TITLE_H), &s, th.value().color(th.bad), Align::Left);
-        } else if let Some(o) = &self.app.offline {
-            ui.text(Rect::new(x, 0.0, w - x - 330.0, TITLE_H), o, th.value().color(th.bad), Align::Left);
+        } else if let Some(o) = self.app.offline.as_ref().or(self.message.as_ref()) {
+            let o = fonts.ellipsize(&th.value(), o, w - x - 330.0);
+            ui.text(Rect::new(x, 0.0, w - x - 330.0, TITLE_H), &o, th.value().color(th.bad), Align::Left);
         }
         let sw = fonts.width(&th.tab(), "Settings") + 28.0;
         if ui.tab(Rect::new(w - 3.0 * 46.0 - 18.0 - sw, 7.0, sw, 30.0), "Settings", self.settings) {
             self.settings = !self.settings;
         }
-        for (i, icon) in [WindowIcon::Minimize, WindowIcon::Maximize, WindowIcon::Close].into_iter().enumerate() {
-            ui.window_button(Rect::new(w - 3.0 * 46.0 + i as f32 * 46.0 - 6.0, 8.0, 40.0, 28.0), icon);
+        let max = if input.maximized { WindowIcon::Restore } else { WindowIcon::Maximize };
+        for (i, icon) in [WindowIcon::Minimize, max, WindowIcon::Close].into_iter().enumerate() {
+            if ui.window_button(Rect::new(w - 3.0 * 46.0 + i as f32 * 46.0 - 6.0, 8.0, 40.0, 28.0), icon) {
+                self.acts.push([Act::Minimize, Act::Maximize, Act::Close][i]);
+            }
         }
 
         let body = Rect::new(0.0, TITLE_H, w, h - TITLE_H);
@@ -214,9 +383,11 @@ impl Gui {
         if let Some(c) = self.confirm.clone() {
             self.confirm_box(&mut ui, win, &c);
         }
-        let (scene, ..) = ui.finish();
+        let (scene, cursor, interactive, redraw_in) = ui.finish();
+        self.clipboard = mem.copy.take();
         self.mem = mem;
         self.fonts = fonts;
+        self.frame = (cursor, interactive, redraw_in);
         scene
     }
 
@@ -260,6 +431,13 @@ impl Gui {
         let names: Vec<(String, bool)> = (self.app.endpoints().iter().map(|e| (e.name.clone(), false)))
             .chain(self.app.programs().iter().map(|p| (p.name.clone(), true)))
             .collect();
+        // one more port under each endpoint: a new route is drawn from it to any port of another endpoint
+        for (name, program) in &names {
+            if !program {
+                let list = ports.entry(name.clone()).or_default();
+                list.push(Port::new(SPARE, Side::Bottom, CARD.0 / 2.0));
+            }
+        }
         let mut view = self.view;
         let mut at = std::mem::take(&mut self.at);
         let mut cv = ui.canvas(id("routes"), area, &mut view);
@@ -271,7 +449,9 @@ impl Gui {
             let node = self.node(name);
             let p = at.entry(name.clone()).or_insert(pt(40.0, 40.0));
             let my_ports = ports.get(name).cloned().unwrap_or_default();
-            let tall = CARD.1.max(26.0 + my_ports.len().saturating_sub(1) as f32 * 11.0 + 30.0);
+            let side = |s: Side| my_ports.iter().filter(|p| p.side == s).count();
+            let most = side(Side::Left).max(side(Side::Right));
+            let tall = CARD.1.max(26.0 + most.saturating_sub(1) as f32 * 22.0 + 26.0);
             cv.card(node, p, (CARD.0, tall), &my_ports, |ui, r, _| {
                 if *program {
                     self.program_card(ui, r, name);
@@ -281,14 +461,46 @@ impl Gui {
             });
         }
         let mut picked = selected;
-        for e in cv.finish() {
-            if let Event::Selected(s) = e {
-                picked = s;
+        let events = cv.finish();
+        self.view = view;
+        self.at = at;
+        for e in events {
+            match e {
+                Event::Selected(s) => {
+                    picked = s;
+                    if s.is_some() {
+                        self.form = None;
+                    }
+                }
+                Event::Moved { .. } => self.moved = true,
+                Event::Connect { from, to } => {
+                    if let (Some(a), Some(b)) = (self.name_of(from.node), self.name_of(to.node)) {
+                        self.edit(Edit::RouteAdd { path: format!("{a} <-> {b}") });
+                    }
+                }
+                Event::Delete(Sel::Link(l)) => {
+                    if let Some(wi) = wires.iter().find(|x| x.id == l) {
+                        let pairs = self.app.pairs();
+                        let path = pairs.get(wi.pair).map(|p| format!("{} <-> {}", p.a, p.b));
+                        drop(pairs);
+                        if let Some(path) = path {
+                            self.edit(Edit::RouteRemove { path });
+                            picked = None;
+                        }
+                    }
+                }
+                Event::Dropped { payload, at } => {
+                    if let Some(f) = self.app.found.get(payload as usize) {
+                        self.drop_at = Some(pt(at.x - CARD.0 / 2.0, at.y - CARD.1 / 2.0));
+                        self.form = Some(Form::Endpoint { name: String::new(), link: f.link.clone() });
+                        picked = None;
+                    }
+                }
+                // an endpoint takes its routes and their rules with it: that is the panel's Remove, not a key
+                Event::Delete(Sel::Card(_)) | Event::Rewire { .. } | Event::Open(_) => {}
             }
         }
         self.sel = picked;
-        self.view = view;
-        self.at = at;
 
         // arrowheads: which way each line carries frames. Hollow amber: that direction is switched off.
         ui.scene.clip(area);
@@ -371,7 +583,10 @@ impl Gui {
         }
         for (name, value) in &names {
             let picked = selected == Some(Sel::Card(self.node(name)));
-            ui.list_row(row(y), name, value, picked);
+            if ui.list_row(row(y), name, value, picked).1 {
+                self.sel = Some(Sel::Card(self.node(name)));
+                self.form = None;
+            }
             y += 32.0;
         }
         y += 14.0;
@@ -380,7 +595,9 @@ impl Gui {
         let listening = self.app.status.as_ref().is_some_and(|s| s.discovering);
         ui.text(Rect::new(x, y, 80.0, 20.0), "Heard", th.label(), Align::Left);
         ui.text(Rect::new(list.right() - 122.0, y, 62.0, 20.0), "Listen", th.label(), Align::Right);
-        ui.toggle(Rect::new(list.right() - 52.0, y, 40.0, 20.0), listening);
+        if ui.toggle(Rect::new(list.right() - 52.0, y, 40.0, 20.0), listening) {
+            self.send.push(if listening { Request::DiscoverStop } else { Request::DiscoverStart });
+        }
         y += 28.0;
         if self.app.found.is_empty() {
             let s = if listening { "Nothing heard on 14550 or 14551" } else { "Not listening" };
@@ -407,18 +624,20 @@ impl Gui {
             ui.text(Rect::new(r.x + 12.0, r.y + 22.0, r.w - 24.0, 18.0), &what, th.label(), Align::Left);
             y += 46.0;
         }
-        if !self.app.found.is_empty() {
-            ui.link(Rect::new(x, y + 2.0, 60.0, 22.0), "Clear", true);
+        if !self.app.found.is_empty() && ui.link(Rect::new(x, y + 2.0, 60.0, 22.0), "Clear", true) {
+            self.send.push(Request::DiscoverClear);
         }
         // adding by address, at the bottom
         let (bx, bw) = (list.x + 12.0, list.w - 24.0);
         let by = list.bottom() - 84.0;
         if ui.button(Rect::new(bx, by, bw, 30.0), "Add endpoint", matches!(self.form, Some(Form::Endpoint { .. }))) {
             self.form = Some(Form::Endpoint { name: String::new(), link: String::new() });
+            self.sel = None;
         }
         if ui.button(Rect::new(bx, by + 38.0, bw, 30.0), "Add program", matches!(self.form, Some(Form::Program { .. })))
         {
             self.form = Some(Form::Program { name: String::new(), a: String::new(), b: String::new() });
+            self.sel = None;
         }
     }
 
@@ -496,13 +715,36 @@ impl Gui {
 
     /// A label over a text box; the draft lives here until Enter.
     #[allow(clippy::too_many_arguments)]
-    fn field(&mut self, ui: &mut Ui, p: Rect, y: &mut f32, key: &str, label: &str, value: &str, hint: &str) {
+    fn field(
+        &mut self,
+        ui: &mut Ui,
+        p: Rect,
+        y: &mut f32,
+        key: &str,
+        label: &str,
+        value: &str,
+        hint: &str,
+    ) -> Option<String> {
         let th = ui.theme.clone();
         ui.text(Rect::new(p.x, *y, p.w, 16.0), label, th.label(), Align::Left);
-        let text = self.drafts.entry(key.to_string()).or_insert_with(|| value.to_string());
-        let dirty = text != value;
-        ui.input(id(key), Rect::new(p.x, *y + 20.0, p.w, 32.0), text, hint, Save::Draft { dirty });
+        let r = Rect::new(p.x, *y + 20.0, p.w, 32.0);
         *y += 62.0;
+        self.text_box(ui, r, key, value, hint)
+    }
+
+    /// A text box over a saved value: what was typed, once, when Enter saves something new.
+    fn text_box(&mut self, ui: &mut Ui, r: Rect, key: &str, value: &str, hint: &str) -> Option<String> {
+        let text = self.draft(key, value);
+        let dirty = text != value;
+        let resp = ui.input(id(key), r, text, hint, Save::Draft { dirty });
+        let typed = text.trim().to_string();
+        if resp.escaped {
+            self.settle(key, false);
+        } else if resp.submitted {
+            self.settle(key, true);
+            return (typed != value).then_some(typed);
+        }
+        None
     }
 
     fn pair_row(ui: &mut Ui, p: Rect, y: &mut f32, label: &str, value: &str, c: Color) {
@@ -513,11 +755,12 @@ impl Gui {
         *y += 24.0;
     }
 
-    fn switch_row(ui: &mut Ui, p: Rect, y: &mut f32, label: &str, on: bool) {
+    fn switch_row(ui: &mut Ui, p: Rect, y: &mut f32, label: &str, on: bool) -> bool {
         let th = ui.theme.clone();
         ui.text(Rect::new(p.x, *y, p.w - 50.0, 28.0), label, th.value().color(th.text), Align::Left);
-        ui.toggle(Rect::new(p.right() - 36.0, *y, 40.0, 28.0), on);
+        let clicked = ui.toggle(Rect::new(p.right() - 36.0, *y, 40.0, 28.0), on);
         *y += 34.0;
+        clicked
     }
 
     fn section(ui: &mut Ui, p: Rect, y: &mut f32, title: &str) {
@@ -535,7 +778,12 @@ impl Gui {
         let mut y = p.y;
         ui.text(Rect::new(p.x, y, p.w, 24.0), name, th.name().with_size(18.0), Align::Left);
         y += 40.0;
-        self.field(ui, p, &mut y, &format!("{name}.name"), "Name", name, "");
+        self.name_field(ui, p, &mut y, name);
+        let set = |key: &str, value: Option<&str>| Edit::EndpointSet {
+            name: name.to_string(),
+            key: key.to_string(),
+            value: value.map(str::to_string),
+        };
         if e.links.len() > 1 {
             ui.text(Rect::new(p.x, y, p.w, 16.0), "Links, first is preferred", th.label(), Align::Left);
             y += 22.0;
@@ -555,11 +803,21 @@ impl Gui {
             y += 8.0;
         } else {
             let addr = self.addr(&e.links[0]);
-            self.field(ui, p, &mut y, &format!("{name}.link"), "Address", &addr, "udpin:0.0.0.0:14551");
+            if let Some(new) =
+                self.field(ui, p, &mut y, &format!("{name}.link"), "Address", &addr, "udpin:0.0.0.0:14551")
+                && !new.is_empty()
+            {
+                self.edit(set("link", Some(&new)));
+            }
         }
-        Self::switch_row(ui, p, &mut y, "On", e.enabled);
+        if Self::switch_row(ui, p, &mut y, "On", e.enabled) {
+            self.edit(set("enabled", e.enabled.then_some("false")));
+        }
         let tlog = self.app.status.as_ref().and_then(|s| s.snapshot.tlogs.iter().find(|t| t.endpoint == name)).cloned();
-        Self::switch_row(ui, p, &mut y, "Record a tlog", tlog.is_some());
+        let recording = self.app.config.as_ref().and_then(|c| c.endpoint(name)).map_or(tlog.is_some(), |c| c.tlog);
+        if Self::switch_row(ui, p, &mut y, "Record a tlog", recording) {
+            self.edit(set("tlog", (!recording).then_some("true")));
+        }
         if let Some(t) = tlog {
             let s = format!("{}  {:.1} MB", t.path.display(), t.bytes as f64 / 1e6);
             let s = ui.fonts.ellipsize_start(&th.label(), &s, p.w);
@@ -592,7 +850,22 @@ impl Gui {
                 y += 24.0;
             }
         }
-        ui.button_tone(Rect::new(p.x, p.bottom() - 32.0, 110.0, 30.0), "Remove", th.bad, false);
+        if ui.button_tone(Rect::new(p.x, p.bottom() - 32.0, 110.0, 30.0), "Remove", th.bad, false) {
+            self.edit(Edit::EndpointRemove { name: name.to_string() });
+            self.sel = None;
+        }
+    }
+
+    /// The name box of an endpoint or program; a new name follows it everywhere, its card included.
+    fn name_field(&mut self, ui: &mut Ui, p: Rect, y: &mut f32, name: &str) {
+        if let Some(to) = self.field(ui, p, y, &format!("{name}.name"), "Name", name, "")
+            && !to.is_empty()
+        {
+            if let Some(at) = self.at.get(name).copied() {
+                self.at.insert(to.clone(), at);
+            }
+            self.edit(Edit::EndpointRename { name: name.to_string(), to });
+        }
     }
 
     fn program_panel(&mut self, ui: &mut Ui, p: Rect, name: &str) {
@@ -601,16 +874,42 @@ impl Gui {
         let mut y = p.y;
         ui.text(Rect::new(p.x, y, p.w, 24.0), name, th.name().with_size(18.0), Align::Left);
         y += 40.0;
-        self.field(ui, p, &mut y, &format!("{name}.name"), "Name", name, "");
+        self.name_field(ui, p, &mut y, name);
+        let set = |key: &str, value: Option<String>| Edit::EndpointSet {
+            name: name.to_string(),
+            key: key.to_string(),
+            value,
+        };
         let (a, b) = (self.addr(&format!("{name}:a")), self.addr(&format!("{name}:b")));
-        self.field(ui, p, &mut y, &format!("{name}.a"), "Side a, the route's first end", &a, "");
-        self.field(ui, p, &mut y, &format!("{name}.b"), "Side b, its other end", &b, "");
-        Self::switch_row(ui, p, &mut y, "On", s.enabled);
+        let sides = |a: &str, b: &str| Some(format!("{{ a = {a:?}, b = {b:?} }}"));
+        if let Some(new) = self.field(ui, p, &mut y, &format!("{name}.a"), "Side a, the route's first end", &a, "")
+            && !new.is_empty()
+        {
+            self.edit(set("passthrough", sides(&new, &b)));
+        }
+        if let Some(new) = self.field(ui, p, &mut y, &format!("{name}.b"), "Side b, its other end", &b, "")
+            && !new.is_empty()
+        {
+            self.edit(set("passthrough", sides(&a, &new)));
+        }
+        if Self::switch_row(ui, p, &mut y, "On", s.enabled) {
+            self.edit(set("enabled", s.enabled.then(|| "false".to_string())));
+        }
         ui.text(Rect::new(p.x, y, p.w, 16.0), "When it stalls", th.label(), Align::Left);
         y += 22.0;
+        let stops = self
+            .app
+            .config
+            .as_ref()
+            .and_then(|c| c.endpoint(name))
+            .is_some_and(|c| matches!(c.kind, Kind::Passthrough { on_fail: OnFail::Block, .. }));
         let bw = (p.w - 8.0) / 2.0;
-        ui.button(Rect::new(p.x, y, bw, 30.0), "Go around it", true);
-        ui.button(Rect::new(p.x + bw + 8.0, y, bw, 30.0), "Stop route", false);
+        if ui.button(Rect::new(p.x, y, bw, 30.0), "Go around it", !stops) && stops {
+            self.edit(set("on_fail", None));
+        }
+        if ui.button(Rect::new(p.x + bw + 8.0, y, bw, 30.0), "Stop route", stops) && !stops {
+            self.edit(set("on_fail", Some("block".into())));
+        }
         y += 38.0;
         Self::section(ui, p, &mut y, "Traffic");
         Self::pair_row(ui, p, &mut y, "Handed over", &num(s.sent), th.text);
@@ -618,7 +917,10 @@ impl Gui {
         if s.sent > s.returned {
             Self::pair_row(ui, p, &mut y, "Kept or dropped", &num(s.sent - s.returned), th.text2);
         }
-        ui.button_tone(Rect::new(p.x, p.bottom() - 32.0, 110.0, 30.0), "Remove", th.bad, false);
+        if ui.button_tone(Rect::new(p.x, p.bottom() - 32.0, 110.0, 30.0), "Remove", th.bad, false) {
+            self.edit(Edit::EndpointRemove { name: name.to_string() });
+            self.sel = None;
+        }
     }
 
     fn route_panel(&mut self, ui: &mut Ui, p: Rect, pair: usize) {
@@ -643,10 +945,16 @@ impl Gui {
             }
             match leg {
                 Some(l) => {
-                    ui.toggle(Rect::new(r.right() - 44.0, y, 40.0, 36.0), l.enabled);
+                    if ui.toggle(Rect::new(r.right() - 44.0, y, 40.0, 36.0), l.enabled) {
+                        let value = l.enabled.then(|| "false".to_string());
+                        let path = self.app.detail_path(from, to, "enabled");
+                        self.edit(Edit::DetailSet { path, key: "enabled".into(), value });
+                    }
                 }
                 None => {
-                    ui.link(Rect::new(r.right() - 44.0, y, 44.0, 36.0), "Add", true);
+                    if ui.link(Rect::new(r.right() - 44.0, y, 44.0, 36.0), "Add", true) {
+                        self.edit(Edit::RouteAdd { path: format!("{from} -> {to}") });
+                    }
                 }
             }
             y += 40.0;
@@ -671,9 +979,10 @@ impl Gui {
             let shown = value.trim_matches(['[', ']']).replace('"', "");
             ui.text(Rect::new(p.x, y, p.w, 16.0), label, th.label(), Align::Left);
             let k = format!("{from}>{to}.{key}");
-            let text = self.drafts.entry(k.clone()).or_insert(shown.clone());
-            let dirty = *text != shown;
-            ui.input(id(&k), Rect::new(p.x, y + 19.0, p.w, 30.0), text, none, Save::Draft { dirty });
+            if let Some(new) = self.text_box(ui, Rect::new(p.x, y + 19.0, p.w, 30.0), &k, &shown, none) {
+                let path = self.app.detail_path(from, to, key);
+                self.edit(Edit::DetailSet { path, key: key.into(), value: typed_value(key, &new) });
+            }
             y += 56.0;
         }
         Self::section(ui, p, &mut y, "Messages");
@@ -704,15 +1013,20 @@ impl Gui {
             }
             y += 22.0;
         }
-        ui.button_tone(Rect::new(p.x, p.bottom() - 32.0, 150.0, 30.0), "Remove route", th.bad, false);
+        if ui.button_tone(Rect::new(p.x, p.bottom() - 32.0, 150.0, 30.0), "Remove route", th.bad, false) {
+            self.edit(Edit::RouteRemove { path: format!("{a} <-> {b}") });
+            self.sel = None;
+        }
     }
 
     fn form_panel(&mut self, ui: &mut Ui, p: Rect, form: Form) {
         let th = ui.theme.clone();
         let mut y = p.y;
-        let box_ = |ui: &mut Ui, y: &mut f32, key: &str, label: &str, text: &mut String, hint: &str| {
+        let mut entered = false;
+        let mut box_ = |ui: &mut Ui, y: &mut f32, key: &str, label: &str, text: &mut String, hint: &str| {
             ui.text(Rect::new(p.x, *y, p.w, 16.0), label, th.label(), Align::Left);
-            ui.input(id(key), Rect::new(p.x, *y + 20.0, p.w, 32.0), text, hint, Save::Form { dirty: false });
+            let r = Rect::new(p.x, *y + 20.0, p.w, 32.0);
+            entered |= ui.input(id(key), r, text, hint, Save::Form { dirty: false }).submitted;
             *y += 62.0;
         };
         let mut form = form;
@@ -756,12 +1070,23 @@ impl Gui {
             }
         };
         let bw = (p.w - 8.0) / 2.0;
-        if ready {
-            ui.button_primary(Rect::new(p.x, y, bw, 32.0), "Add");
+        let add = if ready {
+            ui.button_primary(Rect::new(p.x, y, bw, 32.0), "Add")
         } else {
             ui.button(Rect::new(p.x, y, bw, 32.0), "Add", false);
-        }
+            false
+        };
         if ui.button(Rect::new(p.x + bw + 8.0, y, bw, 32.0), "Cancel", false) {
+            self.form = None;
+            self.drop_at = None;
+            return;
+        }
+        if add || (ready && entered) {
+            let t = |s: &String| s.trim().to_string();
+            self.edit(match &form {
+                Form::Endpoint { name, link } => Edit::EndpointAdd { name: t(name), link: t(link) },
+                Form::Program { name, a, b } => Edit::ProgramAdd { name: t(name), a: t(a), b: t(b) },
+            });
             self.form = None;
             return;
         }
@@ -788,8 +1113,16 @@ impl Gui {
             Align::Left,
         );
         let label = format!("Hold to {}", c.action);
-        ui.hold_button(id("confirm"), Rect::new(p.x, p.bottom() - 34.0, 200.0, 34.0), &label, th.warn, false);
+        let held =
+            ui.hold_button(id("confirm"), Rect::new(p.x, p.bottom() - 34.0, 200.0, 34.0), &label, th.warn, false);
         if ui.button(Rect::new(p.right() - 110.0, p.bottom() - 34.0, 110.0, 34.0), "Cancel", false) {
+            self.confirm = None;
+        } else if held > 0 {
+            match &c.then {
+                Then::Send(request) => self.send.push(request.clone()),
+                Then::Act(act) => self.acts.push(*act),
+                Then::Nothing => {}
+            }
             self.confirm = None;
         }
     }
@@ -803,13 +1136,25 @@ impl Gui {
         let tlog = self.app.config.as_ref().map(|c| c.tlog.clone()).unwrap_or_default();
         ui.text(Rect::new(p.x, y, p.w, 16.0), "Recordings", th.label(), Align::Left);
         y += 26.0;
-        let dir = tlog.dir.as_ref().map_or("tlogs, in Charon's folder".to_string(), |d| d.display().to_string());
-        self.field(ui, p, &mut y, "tlog.dir", "Folder", &dir, "");
+        let dir = tlog.dir.as_ref().map_or(String::new(), |d| d.display().to_string());
+        let set = |key: &str, new: String, text: bool| Edit::TlogSet {
+            key: key.to_string(),
+            value: (!new.is_empty()).then(|| if text { format!("{new:?}") } else { new }),
+        };
+        if let Some(new) = self.field(ui, p, &mut y, "tlog.dir", "Folder", &dir, "tlogs, in Charon's folder") {
+            self.edit(set("dir", new, true));
+        }
         let half = Rect::new(p.x, y, (p.w - 12.0) / 2.0, 0.0);
         let mut y2 = y;
-        self.field(ui, half, &mut y, "tlog.files", "Keep at most, files", &tlog.max_files.to_string(), "");
+        let files = tlog.max_files.to_string();
+        if let Some(new) = self.field(ui, half, &mut y, "tlog.files", "Keep at most, files", &files, "100") {
+            self.edit(set("max_files", new, false));
+        }
         let other = Rect::new(half.right() + 12.0, y2, half.w, 0.0);
-        self.field(ui, other, &mut y2, "tlog.mb", "Keep at most, MB", &tlog.max_total_mb.to_string(), "");
+        let mb = tlog.max_total_mb.to_string();
+        if let Some(new) = self.field(ui, other, &mut y2, "tlog.mb", "Keep at most, MB", &mb, "4096") {
+            self.edit(set("max_total_mb", new, false));
+        }
         Self::section(ui, p, &mut y, "Accent colour");
         let mut x = p.x;
         let mut pick = None;
@@ -824,12 +1169,15 @@ impl Gui {
         }
         if let Some(i) = pick {
             self.set_accent(i);
+            self.moved = true;
         }
         y += 36.0;
         Self::section(ui, p, &mut y, "Config file");
         let path = self.app.status.as_ref().map_or(String::new(), |s| s.config_path.display().to_string());
         ui.text(Rect::new(p.x, y, p.w - 170.0, 30.0), &path, th.value().color(th.text), Align::Left);
-        ui.button(Rect::new(p.right() - 160.0, y, 160.0, 30.0), "Show in folder", false);
+        if ui.button(Rect::new(p.right() - 160.0, y, 160.0, 30.0), "Show in folder", false) {
+            self.acts.push(Act::ShowFolder);
+        }
         y += 40.0;
         let s = "Edits made to the file by hand are picked up within two seconds.";
         ui.text(Rect::new(p.x, y, p.w, 18.0), s, th.label(), Align::Left);
@@ -837,6 +1185,10 @@ impl Gui {
         Self::section(ui, p, &mut y, "Service");
         let v = self.app.status.as_ref().map_or(String::new(), |s| s.version.clone());
         Self::pair_row(ui, Rect::new(p.x, y, 300.0, 0.0), &mut y, "Charon", &v, th.text);
-        ui.button_tone(Rect::new(p.x, y + 10.0, 190.0, 30.0), "Stop the service", th.bad, false);
+        if ui.button_tone(Rect::new(p.x, y + 10.0, 190.0, 30.0), "Stop the service", th.bad, false)
+            && self.may_quit(Act::Stop)
+        {
+            self.acts.push(Act::Stop);
+        }
     }
 }

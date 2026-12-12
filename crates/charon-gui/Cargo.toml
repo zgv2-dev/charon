@@ -6,12 +6,19 @@ edition.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "charon-gui"
+path = "src/main.rs"
+
 [dependencies]
 charon = { path = "../charon" }
 charon-service = { path = "../charon-service" }
 # the shared model of the service's state (to move into a crate of its own when the window is built)
 charon-tui = { path = "../charon-tui" }
 vitrum = { git = "https://github.com/zgv2-dev/vitrum", rev = "aa22e6d31edcaed27e1be371cb365de79acb1279" }
+vitrum-shell = { git = "https://github.com/zgv2-dev/vitrum", rev = "aa22e6d31edcaed27e1be371cb365de79acb1279" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
+toml_edit = "0.25"
 
 [dev-dependencies]
 vitrum = { git = "https://github.com/zgv2-dev/vitrum", rev = "aa22e6d31edcaed27e1be371cb365de79acb1279", features = ["soft"] }

@@ -65,6 +65,16 @@ pub enum Edit {
         key: String,
         value: Option<String>,
     },
+    /// A new name for an endpoint or program, in routes, route detail, `via` chains and groups as well.
+    EndpointRename {
+        name: String,
+        to: String,
+    },
+    /// A key of `[tlog]` (`dir`, `max_files`, `max_total_mb`); no value takes it back to its default.
+    TlogSet {
+        key: String,
+        value: Option<String>,
+    },
     /// `A -> C` adds one leg, `A <-> C` both; legs that exist stay as they are.
     RouteAdd {
         path: String,

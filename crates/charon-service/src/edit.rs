@@ -67,6 +67,76 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String, String> {
                 }
             }
         }
+        Edit::EndpointRename { name, to } => {
+            let to = to.trim();
+            if to.is_empty() || to.contains(['<', '>', '-', ' ', '.', '"']) {
+                return Err("a name is letters, digits and _ with no spaces".into());
+            }
+            let table = endpoints(&mut doc)?;
+            if table.contains_key(to) {
+                return Err(format!("there is already an endpoint {to}"));
+            }
+            let Some(item) = table.remove(name) else {
+                return Err(format!("there is no endpoint {name}"));
+            };
+            table.insert(to, item);
+            let swap = |n: &str| if n == name { to.to_string() } else { n.to_string() };
+            let path = |text: &str| {
+                let (from, to, both) = split_path(text).ok()?;
+                (from == *name || to == *name)
+                    .then(|| format!("{} {} {}", swap(&from), if both { "<->" } else { "->" }, swap(&to)))
+            };
+            let names = |list: &mut Array| {
+                for v in list.iter_mut() {
+                    if v.as_str() == Some(name) {
+                        let decor = v.decor().clone();
+                        *v = Value::from(to);
+                        *v.decor_mut() = decor;
+                    }
+                }
+            };
+            if let Some(routes) = doc.get_mut("routes").and_then(Item::as_array_mut) {
+                for v in routes.iter_mut() {
+                    if let Some(new) = v.as_str().and_then(path) {
+                        let decor = v.decor().clone();
+                        *v = Value::from(new);
+                        *v.decor_mut() = decor;
+                    }
+                }
+            }
+            if let Some(details) = doc.get_mut("route").and_then(Item::as_array_of_tables_mut) {
+                for t in details.iter_mut() {
+                    if let Some(new) = t.get("path").and_then(Item::as_str).and_then(path) {
+                        t.insert("path", value(new));
+                    }
+                    if let Some(via) = t.get_mut("via").and_then(Item::as_array_mut) {
+                        names(via);
+                    }
+                }
+            }
+            for (_, e) in endpoints(&mut doc)?.iter_mut() {
+                if let Some(group) = e.get_mut("group").and_then(Item::as_array_mut) {
+                    names(group);
+                }
+            }
+        }
+        Edit::TlogSet { key, value: v } => {
+            let item = doc.entry("tlog").or_insert(Item::Table(Table::new()));
+            let Some(t) = item.as_table_like_mut() else {
+                return Err("tlog settings are a table: [tlog]".into());
+            };
+            match v {
+                Some(v) => {
+                    t.insert(key, Item::Value(parse_value(v)));
+                }
+                None => {
+                    t.remove(key);
+                }
+            }
+            if t.is_empty() {
+                doc.remove("tlog");
+            }
+        }
         Edit::RouteAdd { path } => {
             let (from, to, both) = split_path(path)?;
             let mut legs = legs(&doc);
@@ -467,6 +537,33 @@ block_msgs = ["RC_CHANNELS_RAW"]
         assert!(out.contains("routes = [\"C -> A\"]") && out.contains("path = \"C -> A\"\nvia = [\"f\"]"), "{out}");
         let out = run(text, Edit::RouteRemove { path: "A <-> C".into() });
         assert!(!out.contains("via"), "{out}");
+    }
+
+    #[test]
+    fn a_rename_follows_the_name_everywhere() {
+        let text = "routes = [\n  \"A <-> C\", # main\n  \"A -> D\",\n]\n\n# radio\n[endpoints.A]\nlink = \"udpin:0.0.0.0:1\"\n[endpoints.C]\nlink = \"udpout:127.0.0.1:2\"\n[endpoints.D]\nlink = \"udpout:127.0.0.1:3\"\n[endpoints.g]\npassthrough = { a = \"udpout:127.0.0.1:17\", b = \"udpin:127.0.0.1:18\" }\n\n[[route]]\npath = \"A <-> C\"\nvia = [\"g\"]\n";
+        let out = run(text, Edit::EndpointRename { name: "A".into(), to: "fc".into() });
+        assert_eq!(routes(&out), ["fc <-> C", "fc -> D"]);
+        assert!(
+            out.contains("# main") && out.contains("# radio\n[endpoints.fc]") && out.contains("path = \"fc <-> C\"")
+        );
+        assert!(out.find("[endpoints.fc]").unwrap() < out.find("[endpoints.C]").unwrap(), "{out}");
+        let out = run(&out, Edit::EndpointRename { name: "g".into(), to: "gate".into() });
+        assert!(out.contains("via = [\"gate\"]") && out.contains("[endpoints.gate]"));
+        assert!(apply(&out, &Edit::EndpointRename { name: "fc".into(), to: "C".into() }).is_err());
+        assert!(apply(&out, &Edit::EndpointRename { name: "fc".into(), to: "a b".into() }).is_err());
+        assert!(apply(&out, &Edit::EndpointRename { name: "nope".into(), to: "x".into() }).is_err());
+    }
+
+    #[test]
+    fn recording_settings_are_set_and_taken_back() {
+        let out = run(BASE, Edit::TlogSet { key: "max_files".into(), value: Some("20".into()) });
+        assert!(out.contains("[tlog]\nmax_files = 20"), "{out}");
+        let out = run(&out, Edit::TlogSet { key: "dir".into(), value: Some("D:\\logs".into()) });
+        assert_eq!(Config::parse(&out).unwrap().config.tlog.dir.unwrap().to_str(), Some("D:\\logs"));
+        let out = run(&out, Edit::TlogSet { key: "dir".into(), value: None });
+        let out = run(&out, Edit::TlogSet { key: "max_files".into(), value: None });
+        assert!(!out.contains("tlog"), "{out}");
     }
 
     #[test]
