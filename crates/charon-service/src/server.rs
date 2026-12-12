@@ -309,9 +309,12 @@ impl Shared {
         if d.running() {
             d.start(&addrs(&new)).await;
         }
+        let saved = addrs(&new);
         let result = self.router.apply(new).await;
-        if result.is_err() && d.running() {
-            d.start(&addrs(old)).await;
+        match &result {
+            Ok(()) => d.forget(&saved),
+            Err(_) if d.running() => d.start(&addrs(old)).await,
+            Err(_) => {}
         }
         result
     }

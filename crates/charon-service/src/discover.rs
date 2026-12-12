@@ -50,7 +50,6 @@ impl Discovery {
             let ours = in_use.iter().any(|a| matches!(a, Addr::UdpIn(l) if l.port() == port));
             if ours {
                 self.notes.push(format!("UDP {port} is one of your endpoints already"));
-                self.udp.lock().unwrap().retain(|(p, _), _| *p != port);
                 continue;
             }
             // an endpoint sends there: the port belongs to the program that is to receive it (a ground station
@@ -58,7 +57,6 @@ impl Discovery {
             let here = Addr::UdpIn((Ipv4Addr::UNSPECIFIED, port).into());
             if in_use.iter().any(|a| a.reaches(&here)) {
                 self.notes.push(format!("UDP {port} is where one of your endpoints sends: left free for that program"));
-                self.udp.lock().unwrap().retain(|(p, _), _| *p != port);
                 continue;
             }
             let sock = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).await {
@@ -109,12 +107,22 @@ impl Discovery {
                 Vec::new()
             }
         };
-        self.serial
-            .retain(|p| !in_use.iter().any(|a| matches!(a, Addr::Serial { port, .. } if port.eq_ignore_ascii_case(p))));
+        self.forget(in_use);
         if self.tasks.is_empty() {
             // still "on" as far as the person is concerned: the notes say why nothing is being watched
             self.tasks.push(tokio::spawn(std::future::pending()));
         }
+    }
+
+    /// Drops what was heard at addresses that are endpoints of the running config now, or that one of them
+    /// sends to: those are saved, not waiting to be added.
+    pub fn forget(&mut self, in_use: &[Addr]) {
+        self.udp.lock().unwrap().retain(|(port, _), _| {
+            let here = Addr::UdpIn((Ipv4Addr::UNSPECIFIED, *port).into());
+            !in_use.iter().any(|a| matches!(a, Addr::UdpIn(l) if l.port() == *port) || a.reaches(&here))
+        });
+        self.serial
+            .retain(|p| !in_use.iter().any(|a| matches!(a, Addr::Serial { port, .. } if port.eq_ignore_ascii_case(p))));
     }
 
     /// Returns once the ports are free again.
@@ -184,5 +192,21 @@ mod tests {
         assert!(free.is_ok(), "{:?}", d.notes());
         assert!(d.notes().iter().any(|n| n.contains("14550")), "{:?}", d.notes());
         d.stop().await;
+    }
+
+    #[test]
+    fn what_was_heard_goes_once_it_is_an_endpoint() {
+        let mut d = Discovery::default();
+        for port in [14550, 14551, 14552] {
+            d.udp.lock().unwrap().insert((port, "127.0.0.1:5000".parse().unwrap()), Heard::default());
+        }
+        d.serial = vec!["COM4".into(), "COM3".into()];
+        let addrs: Vec<Addr> = ["udpin:0.0.0.0:14551", "udpout:127.0.0.1:14550", "serial:com4:57600"]
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        d.forget(&addrs);
+        let left: Vec<String> = d.found().into_iter().map(|f| f.link).collect();
+        assert_eq!(left, ["udpin:0.0.0.0:14552", "serial:COM3:57600"]);
     }
 }
