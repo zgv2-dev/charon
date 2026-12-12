@@ -70,15 +70,17 @@ fn a_station_is_set_up_by_mouse_against_a_real_service() {
     assert!(rig.gui.app.endpoints().is_empty());
 
     // the form's Add button, twice
-    let add = pt(PX + 60.0, PY + 40.0 + 2.0 * 62.0 + 116.0 + 16.0);
-    for (name, addr) in [("fc", "udpin:127.0.0.1:24551"), ("gcs", "udpout:127.0.0.1:24550")] {
-        rig.gui.form = Some(Form::Endpoint { name: name.into(), link: addr.into() });
+    let add = pt(PX + 60.0, PY + 40.0 + 4.0 * 62.0 + 8.0 + 16.0);
+    for (name, kind, a, b) in [("fc", 0, "24551", "127.0.0.1"), ("gcs", 1, "127.0.0.1", "24550")] {
+        rig.gui.form = Some(Form::Endpoint { name: name.into(), kind, a: a.into(), b: b.into() });
         rig.frame(Input::default());
         rig.click(add);
         assert!(rig.gui.form.is_none(), "Add took the form");
         let n = rig.gui.app.endpoints().len();
         rig.until("the endpoint is there", |g| g.app.endpoints().len() == n + 1);
     }
+    assert!(rig.gui.app.text.contains("link = \"udpin:127.0.0.1:24551\""), "{}", rig.gui.app.text);
+    assert!(rig.gui.app.text.contains("link = \"udpout:127.0.0.1:24550\""), "{}", rig.gui.app.text);
     let (fc, gcs) = (rig.gui.at["fc"], rig.gui.at["gcs"]);
     assert_ne!(fc, gcs, "new cards don't land on each other");
 

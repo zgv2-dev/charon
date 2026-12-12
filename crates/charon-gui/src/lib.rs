@@ -37,8 +37,18 @@ pub const ACCENTS: [(&str, Option<u32>); 5] = [
 /// A form open in the side panel.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Form {
-    Endpoint { name: String, link: String },
-    Program { name: String, a: String, b: String },
+    /// `kind` is one of [`conn::KINDS`]; `a` and `b` are its two fields.
+    Endpoint {
+        name: String,
+        kind: usize,
+        a: String,
+        b: String,
+    },
+    Program {
+        name: String,
+        a: String,
+        b: String,
+    },
 }
 
 /// A change that reaches an armed vehicle, waiting for a held button.
@@ -73,6 +83,7 @@ pub enum Act {
     ShowFolder,
 }
 
+pub mod conn;
 pub mod layout;
 pub mod service;
 
@@ -492,7 +503,8 @@ impl Gui {
                 Event::Dropped { payload, at } => {
                     if let Some(f) = self.app.found.get(payload as usize) {
                         self.drop_at = Some(pt(at.x - CARD.0 / 2.0, at.y - CARD.1 / 2.0));
-                        self.form = Some(Form::Endpoint { name: String::new(), link: f.link.clone() });
+                        let (kind, a, b) = conn::split(&f.link);
+                        self.form = Some(Form::Endpoint { name: String::new(), kind, a, b });
                         picked = None;
                     }
                 }
@@ -619,7 +631,7 @@ impl Gui {
                 (None, _) => "serial port".to_string(),
                 (Some(s), false) if s <= 5 => format!("vehicle {}", sys.join(", ")),
                 (Some(s), _) if s <= 5 => "MAVLink".to_string(),
-                (Some(s), _) => format!("quiet for {s} s"),
+                (Some(s), _) => format!("last heard {s} s ago"),
             };
             ui.text(Rect::new(r.x + 12.0, r.y + 22.0, r.w - 24.0, 18.0), &what, th.label(), Align::Left);
             y += 46.0;
@@ -631,7 +643,7 @@ impl Gui {
         let (bx, bw) = (list.x + 12.0, list.w - 24.0);
         let by = list.bottom() - 84.0;
         if ui.button(Rect::new(bx, by, bw, 30.0), "Add endpoint", matches!(self.form, Some(Form::Endpoint { .. }))) {
-            self.form = Some(Form::Endpoint { name: String::new(), link: String::new() });
+            self.form = Some(Form::Endpoint { name: String::new(), kind: 0, a: String::new(), b: String::new() });
             self.sel = None;
         }
         if ui.button(Rect::new(bx, by + 38.0, bw, 30.0), "Add program", matches!(self.form, Some(Form::Program { .. })))
@@ -1031,25 +1043,25 @@ impl Gui {
         };
         let mut form = form;
         let ready = match &mut form {
-            Form::Endpoint { name, link } => {
+            Form::Endpoint { name, kind, a, b } => {
                 ui.text(Rect::new(p.x, y, p.w, 24.0), "New endpoint", th.name().with_size(18.0), Align::Left);
                 y += 40.0;
                 box_(ui, &mut y, "new.name", "Name", name, "fc");
-                box_(ui, &mut y, "new.link", "Address", link, "udpin:0.0.0.0:14551");
-                for (i, l) in [
-                    "udpin:0.0.0.0:14551  listen, UDP",
-                    "udpout:host:14550    send, UDP",
-                    "tcpin:0.0.0.0:5760   TCP server",
-                    "tcpout:host:5760     TCP client",
-                    "serial:COM5:57600    serial port",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    ui.text(Rect::new(p.x, y + i as f32 * 20.0, p.w, 18.0), l, th.label(), Align::Left);
+                ui.text(Rect::new(p.x, y, p.w, 16.0), "Connection", th.label(), Align::Left);
+                let names: Vec<&str> = conn::KINDS.iter().map(|k| k.name).collect();
+                let list = Rect::new(p.x, y + 20.0, p.w, 32.0);
+                y += 62.0;
+                let k = &conn::KINDS[(*kind).min(conn::KINDS.len() - 1)];
+                // keys carry the type, so a box never shows what was typed for another type's field
+                box_(ui, &mut y, &format!("new.{}.a", k.scheme), k.fields[0], a, k.hints[0]);
+                box_(ui, &mut y, &format!("new.{}.b", k.scheme), k.fields[1], b, k.hints[1]);
+                y += 8.0;
+                // the list last: open, it lies over the boxes under it
+                if ui.dropdown(id("new.kind"), list, &names, kind) {
+                    a.clear();
+                    b.clear();
                 }
-                y += 5.0 * 20.0 + 16.0;
-                !name.is_empty() && !link.is_empty()
+                !name.trim().is_empty() && conn::address(*kind, a, b).is_some()
             }
             Form::Program { name, a, b } => {
                 ui.text(Rect::new(p.x, y, p.w, 24.0), "New program", th.name().with_size(18.0), Align::Left);
@@ -1084,7 +1096,9 @@ impl Gui {
         if add || (ready && entered) {
             let t = |s: &String| s.trim().to_string();
             self.edit(match &form {
-                Form::Endpoint { name, link } => Edit::EndpointAdd { name: t(name), link: t(link) },
+                Form::Endpoint { name, kind, a, b } => {
+                    Edit::EndpointAdd { name: t(name), link: conn::address(*kind, a, b).unwrap_or_default() }
+                }
                 Form::Program { name, a, b } => Edit::ProgramAdd { name: t(name), a: t(a), b: t(b) },
             });
             self.form = None;

@@ -127,7 +127,7 @@ fn main() {
     stage.shot(dir, "1-empty", &mut g, rest.clone());
 
     // 2. adding an endpoint by address
-    g.form = Some(Form::Endpoint { name: "gcs".into(), link: "udpout:127.0.0.1:14550".into() });
+    g.form = Some(Form::Endpoint { name: "gcs".into(), kind: 1, a: "127.0.0.1".into(), b: "14550".into() });
     stage.shot(dir, "2-add-endpoint", &mut g, rest.clone());
     g.form = Some(Form::Program { name: "gate".into(), a: "udpout:127.0.0.1:14601".into(), b: String::new() });
     stage.shot(dir, "3-add-program", &mut g, rest.clone());
