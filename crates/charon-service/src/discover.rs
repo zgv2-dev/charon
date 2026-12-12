@@ -41,8 +41,8 @@ impl Discovery {
         !self.tasks.is_empty()
     }
 
-    /// Starts listening. Ports that an endpoint of the running config already uses are left alone, and so are
-    /// ports another program holds; both are said in the notes.
+    /// Starts listening. Ports that an endpoint of the running config already uses or sends to on this machine
+    /// are left alone, and so are ports another program holds; the notes say which.
     pub async fn start(&mut self, in_use: &[Addr]) {
         self.stop().await;
         self.notes.clear();
@@ -50,6 +50,15 @@ impl Discovery {
             let ours = in_use.iter().any(|a| matches!(a, Addr::UdpIn(l) if l.port() == port));
             if ours {
                 self.notes.push(format!("UDP {port} is one of your endpoints already"));
+                self.udp.lock().unwrap().retain(|(p, _), _| *p != port);
+                continue;
+            }
+            // an endpoint sends there: the port belongs to the program that is to receive it (a ground station
+            // can't open a port Charon holds), and listening would only hear Charon itself
+            let here = Addr::UdpIn((Ipv4Addr::UNSPECIFIED, port).into());
+            if in_use.iter().any(|a| a.reaches(&here)) {
+                self.notes.push(format!("UDP {port} is where one of your endpoints sends: left free for that program"));
+                self.udp.lock().unwrap().retain(|(p, _), _| *p != port);
                 continue;
             }
             let sock = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).await {
@@ -157,5 +166,23 @@ impl Discovery {
 impl Drop for Discovery {
     fn drop(&mut self) {
         self.tasks.iter().for_each(|t| t.abort());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_port_an_endpoint_sends_to_is_left_for_the_program_that_listens_there() {
+        let mut d = Discovery::default();
+        let gcs: Addr = "udpout:127.0.0.1:14550".parse().unwrap();
+        d.start(&[gcs]).await;
+        assert!(d.running());
+        // the ground station can still open it, and Charon doesn't hear its own output there
+        let free = charon::platform::bind_udp_exclusive("0.0.0.0:14550".parse().unwrap());
+        assert!(free.is_ok(), "{:?}", d.notes());
+        assert!(d.notes().iter().any(|n| n.contains("14550")), "{:?}", d.notes());
+        d.stop().await;
     }
 }
