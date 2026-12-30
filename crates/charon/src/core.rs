@@ -807,7 +807,10 @@ impl Core {
         if let Some(name) = &e.tlog {
             self.records.push((name.clone(), f.bytes.to_vec()));
         }
-        e.heard.insert((h.sysid, h.compid), Heard { at: now, port, peer });
+        // where a system sits is learned only from a frame that checks out: a junk header would steal its route
+        if f.crc == Crc::Valid {
+            e.heard.insert((h.sysid, h.compid), Heard { at: now, port, peer });
+        }
         // a group is one sender arriving over several links: one counter for all of them
         let counter = if e.group.is_some() { (usize::MAX, 0) } else { (port, peer) };
         // an id nobody can check may be noise with a junk sequence number: it says nothing about loss
@@ -1089,6 +1092,15 @@ link = "udpin:0.0.0.0:14551"
 [endpoints.v2]
 link = "udpin:0.0.0.0:14552"
 "#;
+
+    #[test]
+    fn an_unknown_message_id_does_not_steal_a_route() {
+        let mut b = Bench::new(HUB);
+        b.send("v2", &heartbeat(0, 2, 1, 2, 3));
+        // noise on v1 that reads as system 2's autopilot with an id nobody can check
+        assert_eq!(b.send("v1", &v2(0, 2, 1, 60_000, &[1, 2, 3])), ["gcs"], "still forwarded");
+        assert_eq!(b.send("gcs", &command_long(0, 255, 190, 2, 1, ARM)), ["v2"]);
+    }
 
     #[test]
     fn targeted_frames_go_where_the_target_was_heard() {
@@ -1462,7 +1474,7 @@ link = "udpout:127.0.0.1:14550"
         }
         assert_eq!(b.leg("v1", "gcs").msgs, [(UNKNOWN_MSG, 50, 0)]);
         assert!(b.core.eps[1].seq.is_empty(), "ids nobody can check keep no sequence counters");
-        assert_eq!(b.core.eps[1].heard.len(), 1);
+        assert!(b.core.eps[1].heard.is_empty(), "nor teach a route");
         b.wait(31_000);
         assert!(b.core.eps[1].seq.is_empty() && b.core.eps[1].heard.is_empty());
     }
