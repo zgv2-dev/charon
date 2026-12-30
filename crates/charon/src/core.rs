@@ -773,10 +773,13 @@ impl Core {
         }
         if let Some(g) = &mut e.group {
             let m = &mut g.members[rank];
-            if !m.alive(now) {
-                m.alive_since = Some(now);
+            // only a frame that checks out shows the link is alive: noise looks like an id nobody can check
+            if f.crc == Crc::Valid {
+                if !m.alive(now) {
+                    m.alive_since = Some(now);
+                }
+                m.last_rx = Some(now);
             }
-            m.last_rx = Some(now);
             match g.mode {
                 GroupMode::Failover => {
                     if let Some(a) = g.elect(now) {
@@ -807,7 +810,10 @@ impl Core {
         e.heard.insert((h.sysid, h.compid), Heard { at: now, port, peer });
         // a group is one sender arriving over several links: one counter for all of them
         let counter = if e.group.is_some() { (usize::MAX, 0) } else { (port, peer) };
-        if let Some((last, _)) = e.seq.insert((counter.0, counter.1, h.sysid, h.compid), (h.seq, now)) {
+        // an id nobody can check may be noise with a junk sequence number: it says nothing about loss
+        if f.crc == Crc::Valid
+            && let Some((last, _)) = e.seq.insert((counter.0, counter.1, h.sysid, h.compid), (h.seq, now))
+        {
             let gap = h.seq.wrapping_sub(last.wrapping_add(1));
             if gap < 128 {
                 e.stat.lost += gap as u64;
@@ -1337,6 +1343,23 @@ link = "udpout:127.0.0.1:14550"
     }
 
     #[test]
+    fn unknown_message_ids_do_not_keep_a_failover_link_alive() {
+        let mut b = Bench::new(GROUP);
+        let cmd = command_long(0, 255, 190, 1, 1, ARM);
+        b.send("radio", &heartbeat(0, 1, 1, 2, 3));
+        b.send("starlink", &heartbeat(0, 1, 1, 2, 3));
+        b.core.take_events();
+        assert_eq!(b.send("gcs", &cmd), ["radio"]);
+        // the radio only hisses now: noise reads as ids nobody can check, starlink stays up
+        for i in 0..5u8 {
+            b.wait(500);
+            b.send("radio", &v2(i, 9, 9, 60_000 + i as u32, &[1, 2, 3]));
+            b.send("starlink", &heartbeat(i + 1, 1, 1, 2, 3));
+        }
+        assert_eq!(b.send("gcs", &cmd), ["starlink"], "the radio counts as dead");
+    }
+
+    #[test]
     fn counts_lost_sequence_numbers_and_bad_crcs() {
         let mut b = Bench::new(HUB);
         b.send("v1", &heartbeat(250, 1, 1, 2, 3));
@@ -1347,8 +1370,9 @@ link = "udpout:127.0.0.1:14550"
         assert_eq!(b.send("v1", &bad), [] as [&str; 0]);
         let unknown = v2(4, 1, 1, 60_000, &[1, 2, 3]);
         assert_eq!(b.send("v1", &unknown), ["gcs"], "a message outside the dialect still passes");
+        b.send("v1", &heartbeat(5, 1, 1, 2, 3)); // 3 and 4 lost: the unknown frame says nothing about its sequence
         let e = &b.core.snapshot(b.now).endpoints[1];
-        assert_eq!((e.lost, e.bad_crc, e.frames_in), (7, 1, 5));
+        assert_eq!((e.lost, e.bad_crc, e.frames_in), (8, 1, 6));
     }
 
     #[test]
@@ -1437,7 +1461,8 @@ link = "udpout:127.0.0.1:14550"
             b.send_from("v1", id as Peer, &v2(0, 1, 1, id, &[1]));
         }
         assert_eq!(b.leg("v1", "gcs").msgs, [(UNKNOWN_MSG, 50, 0)]);
-        assert_eq!(b.core.eps[1].seq.len(), 50);
+        assert!(b.core.eps[1].seq.is_empty(), "ids nobody can check keep no sequence counters");
+        assert_eq!(b.core.eps[1].heard.len(), 1);
         b.wait(31_000);
         assert!(b.core.eps[1].seq.is_empty() && b.core.eps[1].heard.is_empty());
     }

@@ -20,7 +20,12 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::{addr::Addr, core::Peer, platform, stream::Deframer};
+use crate::{
+    addr::Addr,
+    core::Peer,
+    frame, platform,
+    stream::{Deframer, UNKNOWN_WAIT},
+};
 
 /// A UDP sender is forgotten after this much silence.
 pub const PEER_TTL: Duration = Duration::from_secs(30);
@@ -46,6 +51,7 @@ pub struct Counters {
     pub packets_in: u64,
     pub bytes_in: u64,
     pub last_tx: Option<Instant>,
+    /// The last frame with a good CRC: noise, and ids nobody can check, don't count as life.
     pub last_rx: Option<Instant>,
     /// Sent while the link was down or its queue full.
     pub dropped: u64,
@@ -169,7 +175,9 @@ impl Ctx {
             let mut c = self.counters.lock().unwrap();
             c.packets_in += 1;
             c.bytes_in += data.len() as u64;
-            c.last_rx = Some(Instant::now());
+            if frame::has_valid(data) {
+                c.last_rx = Some(Instant::now());
+            }
         }
         (self.on_rx)(data, peer);
     }
@@ -291,11 +299,9 @@ async fn udp_in(sock: UdpSocket, mut rx: mpsc::Receiver<Queued>, ctx: Ctx) {
     loop {
         tokio::select! {
             (n, from) = recv(&sock, &mut buf) => {
-                // a far end is someone who has sent MAVLink: anything else would get this endpoint's traffic
-                // for the price of one datagram
-                if !peers.contains_key(&from)
-                    && (peers.len() >= MAX_PEERS
-                        || !crate::frame::frames(&buf[..n]).iter().any(|f| f.crc != crate::frame::Crc::Invalid))
+                // a far end is someone who has sent MAVLink that checks out: anything else (noise, an id nobody
+                // can check) would get this endpoint's traffic for the price of one datagram
+                if !peers.contains_key(&from) && (peers.len() >= MAX_PEERS || !frame::has_valid(&buf[..n]))
                 {
                     ctx.counters.lock().unwrap().skipped += n as u64;
                     continue;
@@ -356,6 +362,8 @@ async fn duplex<S: AsyncRead + AsyncWrite>(
     let (mut read, mut write) = tokio::io::split(stream);
     let mut deframer = Deframer::default();
     let mut buf = vec![0u8; 4096];
+    // a frame with an unknown id ends what was read: it goes on if nothing follows it by then
+    let mut flush_at: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
             r = read.read(&mut buf) => match r {
@@ -366,9 +374,16 @@ async fn duplex<S: AsyncRead + AsyncWrite>(
                         ctx.received(&d, peer);
                     }
                     ctx.counters.lock().unwrap().skipped += deframer.skipped - before;
+                    flush_at = deframer.waiting().then(|| tokio::time::Instant::now() + UNKNOWN_WAIT);
                 }
                 Err(e) => return e,
             },
+            _ = tokio::time::sleep_until(flush_at.unwrap_or_else(tokio::time::Instant::now)), if flush_at.is_some() => {
+                flush_at = None;
+                for d in deframer.flush() {
+                    ctx.received(&d, peer);
+                }
+            }
             Some((data, _)) = rx.recv() => match write.write_all(&data).await {
                 Ok(()) => ctx.sent(data.len()),
                 Err(e) => return e,

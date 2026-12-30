@@ -50,6 +50,11 @@ pub fn frames(datagram: &[u8]) -> Vec<Frame<'_>> {
     out
 }
 
+/// True when `data` holds at least one frame whose CRC checks out.
+pub fn has_valid(data: &[u8]) -> bool {
+    frames(data).iter().any(|f| f.crc == Crc::Valid)
+}
+
 /// Parses the frame starting at `buf[0]`, or `None` if it isn't one or is cut short.
 pub fn parse_one(buf: &[u8]) -> Option<Frame<'_>> {
     let (v2, hdr_len) = match *buf.first()? {
@@ -193,6 +198,17 @@ mod tests {
     fn x25_matches_check_value() {
         // CRC-16/MCRF4XX check value; MAVLink appends CRC_EXTRA as the last byte.
         assert_eq!(x25(b"12345678", b'9'), 0x6F91);
+    }
+
+    #[test]
+    fn has_valid_needs_a_frame_that_checks_out() {
+        let hb = testutil::heartbeat(1, 1, 1, 2, 3);
+        assert!(has_valid(&hb));
+        assert!(!has_valid(&testutil::v2(0, 1, 1, 60_000, &[1, 2, 3])), "an id nobody can check");
+        assert!(!has_valid(b"hello"));
+        let mut bad = hb.clone();
+        bad[12] ^= 0xFF;
+        assert!(!has_valid(&bad));
     }
 
     #[test]
